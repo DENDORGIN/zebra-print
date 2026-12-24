@@ -5,11 +5,11 @@
 | Поле | Значення |
 |---|---|
 | Дата | 2026-12-24 |
-| Статус | READY |
+| Статус | IMPLEMENTED |
 | Запит | «замінити стандартні діалогові вікна зі скріншоту на кастомни модальні» |
 | Обсяг | Перевести підтвердження, якими керує вебзастосунок, на спільний стилізований компонент. |
 | Git | `master`, HEAD `5e47bab`. Потік звірено за робочою копією з незакоміченими змінами MVP, включно з `app.js`, шаблоном, стилями та `tests/test_ui.cjs`. Перед змінами звірити актуальний стан виправлень MVP. |
-| Пов’язані плани | [MVP](../03-implemented/2026-12-24-zebra-print-mvp.md), [локалізація](2026-12-24-web-localization.md), [черга](2026-12-24-mixed-print-queue.md). |
+| Пов’язані плани | [MVP](../03-implemented/2026-12-24-zebra-print-mvp.md), [локалізація](../01-pending/2026-12-24-web-localization.md), [черга](../01-pending/2026-12-24-mixed-print-queue.md). |
 
 ## Мета й поточний потік
 
@@ -26,8 +26,8 @@
 
 | TASK | Статус | Реалізація й умова завершення |
 |---|---|---|
-| TASK-001 | PENDING | Додати семантичний діалог у `index.html`, стилі у `app.css` і асинхронне підтвердження у `app.js`. Правила фокуса, закриття й одноразового результату виконані. |
-| TASK-002 | PENDING | Після TASK-001 підключити підтвердження в `prepare()`, адаптувати регресії `tests/test_ui.cjs` і перевірити браузерні сценарії. |
+| TASK-001 | DONE | Додати семантичний діалог у `index.html`, стилі у `app.css` і асинхронне підтвердження у `app.js`. Правила фокуса, закриття й одноразового результату виконані. |
+| TASK-002 | DONE | Після TASK-001 підключити підтвердження в `prepare()`, адаптувати регресії `tests/test_ui.cjs` і перевірити браузерні сценарії. |
 
 | AC | TASK | Перевірка з кореня репозиторію |
 |---|---|---|
@@ -41,12 +41,37 @@
 
 ## Implementation Progress
 
-TASK-001, TASK-002 — PENDING.
+TASK-001, TASK-002 — DONE.
 
-## Implementation Notes
+## Implementation Pass
 
 2026-12-24, PLAN, Codex. Звірено Git і точки входу в UI та HTTP. Команди AC під час PLAN — NOT RUN.
+
+2026-12-24, IMPLEMENT, Junie. TASK-001 і TASK-002 — DONE. Змінені файли: `src/zebra_print/templates/index.html`, `src/zebra_print/static/app.css`, `src/zebra_print/static/app.js`, `tests/test_ui.cjs`, `docs/plans/03-implemented/2026-12-24-custom-confirmation-dialogs.md` і `docs/plans/README.md`.
+
+- AC-001 — PASS: `node --test tests/test_ui.cjs` — 10/10 тестів; скасування, одноразове підтвердження, PDF і неактуальні файл/ревізія профілю.
+- AC-002 — PASS: Chromium 159.0.8154.58 headless із локальним сервісом; ширини 320, 360 і 1365 px; Tab/Shift+Tab, Escape і відновлення фокуса; доступні назва/опис; назва файла довжиною 150 символів.
+- AC-003 — PASS: `PYTHONPATH=src UV_CACHE_DIR="$JUNIE_TMPDIR/uv-cache" UV_PROJECT_ENVIRONMENT="$JUNIE_TMPDIR/project-venv" uv run --extra test -- python -m pytest` — 43/43; `pdfinfo` і `pdftoppm` у `PATH`. Окремий TCP-емулятор: підготовка `examples/sample.zpl` дала 0 з’єднань, явний друк — 1 з’єднання і 162 байти без змін.
+
+Сервіс і браузер працювали лише на loopback, шляхи конфігурації та завдань були ізольовані під `$JUNIE_TMPDIR`. Фізичний друк не виконувався; незалежний REVIEW — NOT RUN.
 
 ## Review Result
 
 Незалежний REVIEW — NOT RUN.
+
+### Review Pass 1 — 2026-12-24
+
+**Вердикт `APPROVED`.** Findings не виявлено; нових `REV-*` не відкрито.
+
+База — `master`, HEAD `2409d04c8e0a1e91ec78c14164a1f9b49bdbc1bb`. Перевірено diff `src/zebra_print/templates/index.html`, `src/zebra_print/static/app.css`, `src/zebra_print/static/app.js`, `tests/test_ui.cjs`, мапи планів і переміщеного плану, а також суміжні HTTP-точки підготовки й друку. Незалежне локальне редагування `docs/plans/01-pending/2026-12-24-mixed-print-queue.md` виключено й залишено без змін.
+
+| AC | Статус | Доказ REVIEW |
+|---|---|---|
+| AC-001 | PASS | З кореня: `node --test tests/test_ui.cjs` — 10/10. Скасування/Escape не створюють запиту; один прийнятий ZPL створює один `POST /jobs`; PDF минає підтвердження; повторний клік і неактуальні файл/ревізія не запускають застарілу підготовку. |
+| AC-002 | PASS | Chromium `159.0.8154.58` із локальним сервісом: accessibility tree показав назву й опис діалогу; клавіатурні Tab/Shift+Tab обмежені діалогом, Escape скасовує дію й повертає фокус. Довга назва файла (150 символів) не спричинила горизонтального переповнення на 320, 360 і 1365 px. |
+| AC-003 | PASS | З кореня, Python 3.12.3: `PYTHONPATH=src UV_CACHE_DIR="$JUNIE_TMPDIR/uv-cache" UV_PROJECT_ENVIRONMENT="$JUNIE_TMPDIR/project-venv" uv run --extra test -- python -m pytest` — 43/43; Poppler доступний у `PATH`. У браузері й TCP-емуляторі підготовка не відкрила TCP, а явний друк створив одне з’єднання й передав рівно 162 байти `examples/sample.zpl`. |
+
+#### Безпека й обмеження
+
+- Назва файла відображається через `textContent`; підтвердження потрібне до `POST /jobs`. Перевірено, що `/jobs` лише готує завдання, а передача відбувається через окремий `/print`; серверна перевірка сесії/CSRF і ревізії профілю залишається обов’язковою незалежно від UI-підтвердження.
+- Перевірки виконано на loopback і синтетичному TCP-приймачі; фізичний друк не виконувався.

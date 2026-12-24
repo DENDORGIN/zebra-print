@@ -83,6 +83,14 @@ h1 { margin-bottom: 9px; font: 800 32px "Segoe UI", sans-serif; letter-spacing: 
 .field-row > div { display: grid; gap: 7px; }
 .secondary-button { min-height: 36px; border: 1px solid #dce2eb; border-radius: 6px; color: #36445c; background: #f9fafc; font-size: 10px; font-weight: 700; }
 .secondary-button:hover { background: #f0f3f8; }
+.confirmation-dialog { width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow-y: auto; padding: 25px; border: 1px solid var(--line); border-radius: 12px; color: var(--ink); background: var(--paper); box-shadow: 0 18px 60px #10182838; }
+.confirmation-dialog::backdrop { background: #10182880; }
+.confirmation-dialog h2 { margin: 0 0 10px; font: 700 17px "Segoe UI", sans-serif; }
+.confirmation-dialog p { margin: 0; color: #596475; font-size: 12px; line-height: 1.55; }
+.confirmation-dialog .confirmation-file { margin-top: 8px; overflow-wrap: anywhere; color: var(--ink); font-weight: 700; }
+.confirmation-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 23px; }
+.confirmation-actions button { width: auto; min-width: 105px; min-height: 40px; justify-content: center; padding: 0 12px; font-size: 11px; }
+.confirmation-dialog button:focus-visible { outline: 3px solid #2058d588; outline-offset: 3px; }
 .spec-note { display: flex; gap: 9px; margin-top: 19px; padding: 12px; border-radius: 7px; background: #f6f8fc; }
 .note-icon { width: 15px; height: 15px; display: grid; place-items: center; flex: 0 0 auto; border: 1px solid #91a1bb; border-radius: 50%; color: #657693; font: 700 10px Georgia, serif; }
 .spec-note p { margin: 0; color: #6d7889; font-size: 10px; line-height: 1.55; }
@@ -97,6 +105,9 @@ button:focus-visible { outline: 3px solid #2058d555; outline-offset: 2px; }
   .workspace { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .panel { padding: 19px; }
   .drop-zone { min-height: 190px; }
+  .confirmation-dialog { padding: 21px; }
+  .confirmation-actions { flex-direction: column-reverse; }
+  .confirmation-actions button { width: 100%; }
   footer { gap: 10px; line-height: 1.45; }
   footer span:last-child { text-align: right; }
 }

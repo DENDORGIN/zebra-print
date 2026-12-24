@@ -5,28 +5,50 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const app = fs.readFileSync(path.join(__dirname, "../src/zebra_print/static/app.js"), "utf8");
+const template = fs.readFileSync(path.join(__dirname, "../src/zebra_print/templates/index.html"), "utf8");
+const stylesheet = fs.readFileSync(path.join(__dirname, "../src/zebra_print/static/app.css"), "utf8");
 
 function fixture() {
   const elements = new Map();
   const requests = [];
   const printer = { name: "Synthetic receiver", host: "127.0.0.1", port: 19010, dpi: 203, revision: "a" };
+  let activeElement = null;
 
   function element(selector) {
     if (elements.has(selector)) return elements.get(selector);
     const item = {
-      textContent: "", firstElementChild: {}, events: {}, files: [], children: [],
+      textContent: "", firstElementChild: {textContent: ""}, events: {}, files: [], children: [], attributes: {},
       content: selector.includes("printer-revision") ? "a" : "test-csrf",
+      classList: {add() {}, remove() {}},
       querySelector: element,
       replaceChildren(...children) { this.children = children; },
       addEventListener(name, callback) { this.events[name] = callback; },
+      setAttribute(name, value) { this.attributes[name] = value; },
+      getAttribute(name) { return this.attributes[name] ?? (name === "aria-expanded" ? "false" : null); },
+      focus() { activeElement = this; },
+      showModal() { this.open = true; this.showCount = (this.showCount || 0) + 1; },
+      close(value = "") {
+        this.open = false;
+        this.returnValue = value;
+        this.events.close?.();
+      },
+      cancel() { this.close(""); },
     };
+    if (selector === "#printer-settings") {
+      item.elements = {namedItem: (name) => element("#printer-" + name)};
+    }
     elements.set(selector, item);
     return item;
   }
 
+  const document = {querySelector: element, createElement: () => ({})};
+  Object.defineProperty(document, "activeElement", {get: () => activeElement});
   vm.runInNewContext(app, {
-    document: { querySelector: element, createElement: () => ({}) },
-    window: { confirm: () => true },
+    document,
+    queueMicrotask,
+    FormData: function() {
+      return {get: (name) => ({name: "Synthetic receiver", host: "127.0.0.1", port: "19010", dpi: "203"})[name]};
+    },
     fetch(url, {body, headers}) {
       return new Promise((resolve) => {
         requests.push({url, body, headers, respond(data) {
@@ -43,13 +65,127 @@ function fixture() {
   };
   const remove = () => element("#remove-file").events.click();
   const prepared = (id) => ({id, pages: 1, type: "zpl", printer});
-  return { element, button, input, choose, remove, prepared, requests };
+  return {
+    element, button, input, choose, remove, prepared, requests, document,
+    dialog: element("#confirmation-dialog"),
+    cancelConfirmation: element("#confirmation-cancel"),
+    acceptConfirmation: element("#confirmation-accept"),
+  };
 }
 
+test("confirmation dialog has an accessible name, description, and responsive styling", () => {
+  assert.match(template, /<dialog id="confirmation-dialog"[^>]*aria-labelledby="confirmation-title" aria-describedby="confirmation-description confirmation-file"/);
+  assert.match(template, /<h2 id="confirmation-title"><\/h2>/);
+  assert.match(template, /<p id="confirmation-description"><\/p>/);
+  assert.match(stylesheet, /\.confirmation-dialog::backdrop/);
+  assert.match(stylesheet, /\.confirmation-dialog \{[^}]*max-height:/);
+});
+
+test("canceling ZPL confirmation makes no request and restores focus", async () => {
+  const ui = fixture();
+  ui.choose("label<unsafe>.zpl", "^XA^XZ");
+  const preparing = ui.button.events.click();
+
+  assert.equal(ui.dialog.open, true);
+  assert.equal(ui.element("#confirmation-title").textContent, "Підтвердьте підготовку ZPL");
+  assert.match(ui.element("#confirmation-description").textContent, /команди/);
+  assert.equal(ui.element("#confirmation-file").textContent, "label<unsafe>.zpl");
+  assert.equal(ui.document.activeElement, ui.cancelConfirmation);
+  ui.cancelConfirmation.events.click();
+  await preparing;
+
+  assert.equal(ui.requests.length, 0);
+  assert.equal(ui.document.activeElement, ui.button);
+});
+
+test("Escape cancels the confirmation", async () => {
+  const ui = fixture();
+  ui.choose("label.zpl", "^XA^XZ");
+  const preparing = ui.button.events.click();
+  ui.dialog.cancel();
+  await preparing;
+
+  assert.equal(ui.requests.length, 0);
+  assert.equal(ui.dialog.open, false);
+});
+
+test("Tab and Shift+Tab wrap focus within the confirmation dialog", async () => {
+  const ui = fixture();
+  ui.choose("label.zpl", "^XA^XZ");
+  const preparing = ui.button.events.click();
+  let prevented = false;
+
+  ui.dialog.events.keydown({key: "Tab", shiftKey: true, preventDefault() { prevented = true; }});
+  assert.equal(prevented, true);
+  assert.equal(ui.document.activeElement, ui.acceptConfirmation);
+  prevented = false;
+  ui.dialog.events.keydown({key: "Tab", shiftKey: false, preventDefault() { prevented = true; }});
+  assert.equal(prevented, true);
+  assert.equal(ui.document.activeElement, ui.cancelConfirmation);
+
+  ui.cancelConfirmation.events.click();
+  await preparing;
+});
+
+test("repeated clicks while confirmation is open create one preparation request", async () => {
+  const ui = fixture();
+  ui.choose("label.zpl", "^XA^XZ");
+  const preparing = ui.button.events.click();
+  await ui.button.events.click();
+
+  assert.equal(ui.dialog.showCount, 1);
+  ui.acceptConfirmation.events.click();
+  await Promise.resolve();
+  assert.equal(ui.button.disabled, true);
+  assert.equal(ui.document.activeElement, ui.input);
+  assert.deepEqual(ui.requests.map(({url}) => url), ["/jobs"]);
+  ui.requests[0].respond(ui.prepared("one"));
+  await preparing;
+});
+
+test("PDF preparation skips confirmation", async () => {
+  const ui = fixture();
+  ui.choose("label.pdf", "synthetic PDF");
+  const preparing = ui.button.events.click();
+
+  assert.equal(ui.dialog.open, undefined);
+  assert.equal(ui.requests.length, 1);
+  assert.equal(ui.requests[0].url, "/jobs");
+  ui.requests[0].respond({...ui.prepared("pdf"), type: "pdf"});
+  await preparing;
+});
+
+test("changing the file while confirmation is pending prevents a stale request", async () => {
+  const ui = fixture();
+  ui.choose("original.zpl", "^XA^XZ");
+  const preparing = ui.button.events.click();
+  ui.choose("replacement.zpl", "^XA^FDreplacement^FS^XZ");
+  ui.acceptConfirmation.events.click();
+  await preparing;
+
+  assert.equal(ui.requests.length, 0);
+  assert.equal(ui.element("#file-name").textContent, "replacement.zpl");
+});
+
+test("changing the printer revision while confirmation is pending prevents a stale request", async () => {
+  const ui = fixture();
+  ui.choose("label.zpl", "^XA^XZ");
+  const preparing = ui.button.events.click();
+  const saving = ui.element("#printer-settings").events.submit({preventDefault() {}});
+  ui.requests[0].respond({printer: {...ui.prepared("unused").printer, revision: "b"}});
+  await saving;
+  ui.acceptConfirmation.events.click();
+  await preparing;
+
+  assert.deepEqual(ui.requests.map(({url}) => url), ["/settings/printer"]);
+});
+
 test("removing a file while preparation is pending discards the late job", async () => {
-  const { element, button, choose, remove, prepared, requests } = fixture();
+  const { element, button, choose, remove, prepared, requests, acceptConfirmation } = fixture();
   choose("old.zpl", "^XA^XZ");
   const preparing = button.events.click();
+  acceptConfirmation.events.click();
+  await Promise.resolve();
   remove();
   requests[0].respond(prepared("old"));
   await preparing;
@@ -63,9 +199,11 @@ test("removing a file while preparation is pending discards the late job", async
 });
 
 test("replacing a file during preparation submits only the replacement for printing", async () => {
-  const { element, button, choose, prepared, requests } = fixture();
+  const { element, button, choose, prepared, requests, acceptConfirmation } = fixture();
   choose("old.zpl", "^XA^FDold^FS^XZ");
   const oldPreparation = button.events.click();
+  acceptConfirmation.events.click();
+  await Promise.resolve();
   choose("replacement.zpl", "^XA^FDreplacement^FS^XZ");
   requests[0].respond(prepared("old"));
   await oldPreparation;
@@ -75,6 +213,8 @@ test("replacing a file during preparation submits only the replacement for print
   requests[1].respond({ok: true});
 
   const newPreparation = button.events.click();
+  acceptConfirmation.events.click();
+  await Promise.resolve();
   assert.equal(requests[2].body.contents, "^XA^FDreplacement^FS^XZ");
   assert.equal(requests[2].headers["X-Printer-Revision"], "a");
   requests[2].respond(prepared("new"));

@@ -7,6 +7,12 @@
   const removeButton = document.querySelector("#remove-file");
   const printButton = document.querySelector("#print-button");
   const status = document.querySelector("#status");
+  const confirmationDialog = document.querySelector("#confirmation-dialog");
+  const confirmationTitle = document.querySelector("#confirmation-title");
+  const confirmationDescription = document.querySelector("#confirmation-description");
+  const confirmationFile = document.querySelector("#confirmation-file");
+  const confirmationCancel = document.querySelector("#confirmation-cancel");
+  const confirmationAccept = document.querySelector("#confirmation-accept");
   const previewSection = document.querySelector("#preview-section");
   const previewPages = document.querySelector("#preview-pages");
   const pageCount = document.querySelector("#page-count");
@@ -17,10 +23,12 @@
   let selectedFile = null;
   let activeJob = null;
   let selectionVersion = 0;
+  let confirming = false;
   let preparing = false;
   let sending = false;
   let saving = false;
   let uncertain = false;
+  let confirmationResolve = null;
 
   const sizeText = (size) => size < 1024 * 1024
     ? String(Math.max(1, Math.round(size / 1024))) + " КіБ"
@@ -29,9 +37,25 @@
     status.textContent = message;
     status.className = "status " + kind;
   };
+  const confirmAction = ({title, description, fileName, cancelLabel, acceptLabel}) => {
+    if (confirmationResolve) return Promise.resolve(false);
+    confirmationTitle.textContent = title;
+    confirmationDescription.textContent = description;
+    confirmationFile.textContent = fileName || "";
+    confirmationFile.hidden = !fileName;
+    confirmationCancel.textContent = cancelLabel;
+    confirmationAccept.textContent = acceptLabel;
+    confirmationDialog.returnValue = "";
+    const result = new Promise((resolve) => {
+      confirmationResolve = resolve;
+    });
+    confirmationDialog.showModal();
+    confirmationCancel.focus();
+    return result;
+  };
   const buttonText = (text) => { printButton.firstElementChild.textContent = text; };
   const refreshControls = () => {
-    printButton.disabled = !selectedFile || preparing || sending || saving || uncertain;
+    printButton.disabled = !selectedFile || confirming || preparing || sending || saving || uncertain;
     fileInput.disabled = sending;
     removeButton.disabled = sending;
     saveButton.disabled = saving || sending;
@@ -107,6 +131,27 @@
     if (error.printer) applyPrinter(error.printer);
     showStatus(error.message, "error");
   };
+
+  confirmationCancel.addEventListener("click", () => confirmationDialog.close("cancel"));
+  confirmationAccept.addEventListener("click", () => confirmationDialog.close("accept"));
+  confirmationDialog.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab") return;
+    if (event.shiftKey && document.activeElement === confirmationCancel) {
+      event.preventDefault();
+      confirmationAccept.focus();
+    } else if (!event.shiftKey && document.activeElement === confirmationAccept) {
+      event.preventDefault();
+      confirmationCancel.focus();
+    }
+  });
+  confirmationDialog.addEventListener("close", () => {
+    if (confirmationResolve) {
+      const resolve = confirmationResolve;
+      confirmationResolve = null;
+      resolve(confirmationDialog.returnValue === "accept");
+    }
+    queueMicrotask(() => (printButton.disabled ? fileInput : printButton).focus());
+  });
 
   fileInput.addEventListener("change", () => {
     if (!sending) setFile(fileInput.files[0] || null);
@@ -190,9 +235,25 @@
   const prepare = async () => {
     const file = selectedFile;
     const version = selectionVersion;
-    if (file.name.toLowerCase().endsWith(".zpl")
-        && !window.confirm("Цей довірений ZPL-файл може містити команди принтера. Підготувати для передачі?")) {
-      return;
+    const revision = profileRevision;
+    if (!file) return;
+    if (file.name.toLowerCase().endsWith(".zpl")) {
+      confirming = true;
+      refreshControls();
+      let accepted;
+      try {
+        accepted = await confirmAction({
+          title: "Підтвердьте підготовку ZPL",
+          description: "Готовий ZPL може містити команди, які змінюють стан принтера. Продовжуйте лише з довіреним файлом.",
+          fileName: file.name,
+          cancelLabel: "Скасувати",
+          acceptLabel: "Підготувати",
+        });
+      } finally {
+        confirming = false;
+        refreshControls();
+      }
+      if (!accepted || file !== selectedFile || version !== selectionVersion || revision !== profileRevision) return;
     }
     preparing = true;
     refreshControls();
@@ -204,7 +265,7 @@
         headers: {
           "X-CSRF-Token": csrf,
           "X-Filename": encodeURIComponent(file.name),
-          "X-Printer-Revision": profileRevision,
+          "X-Printer-Revision": revision,
           "Content-Type": "application/octet-stream",
         },
         body: file,
@@ -270,7 +331,7 @@
   };
 
   printButton.addEventListener("click", async () => {
-    if (!selectedFile || preparing || sending || saving || uncertain) return;
+    if (!selectedFile || confirming || preparing || sending || saving || uncertain) return;
     if (activeJob) await print();
     else await prepare();
   });
