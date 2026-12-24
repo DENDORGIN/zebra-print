@@ -3,8 +3,7 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     XDG_CONFIG_HOME=/data/config \
-    XDG_DATA_HOME=/data/share \
-    ZEBRA_PRINT_CONTAINER=1
+    XDG_DATA_HOME=/data/share
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends poppler-utils \
@@ -21,4 +20,4 @@ RUN python -m pip install --no-cache-dir . \
 
 USER zebra
 EXPOSE 8765
-ENTRYPOINT ["zebra-print", "--host", "0.0.0.0"]
+ENTRYPOINT ["zebra-print"]

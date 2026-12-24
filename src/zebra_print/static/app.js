@@ -1,18 +1,26 @@
 (() => {
   const csrf = document.querySelector('meta[name="csrf-token"]').content;
+  let profileRevision = document.querySelector('meta[name="printer-revision"]').content;
   const fileInput = document.querySelector("#label-file");
   const dropZone = document.querySelector("#drop-zone");
   const fileCard = document.querySelector("#file-card");
+  const removeButton = document.querySelector("#remove-file");
   const printButton = document.querySelector("#print-button");
   const status = document.querySelector("#status");
   const previewSection = document.querySelector("#preview-section");
   const previewPages = document.querySelector("#preview-pages");
   const pageCount = document.querySelector("#page-count");
+  const jobPrinter = document.querySelector("#job-printer");
   const settings = document.querySelector("#printer-settings");
   const settingsToggle = document.querySelector("#settings-toggle");
+  const saveButton = settings.querySelector('button[type="submit"]');
   let selectedFile = null;
   let activeJob = null;
+  let selectionVersion = 0;
   let preparing = false;
+  let sending = false;
+  let saving = false;
+  let uncertain = false;
 
   const sizeText = (size) => size < 1024 * 1024
     ? String(Math.max(1, Math.round(size / 1024))) + " КіБ"
@@ -21,34 +29,14 @@
     status.textContent = message;
     status.className = "status " + kind;
   };
-  const setFile = (file) => {
-    selectedFile = file;
-    activeJob = null;
-    previewPages.replaceChildren();
-    previewSection.hidden = true;
-    if (!file) {
-      fileCard.hidden = true;
-      printButton.disabled = true;
-      printButton.firstElementChild.textContent = "Підготувати етикетку";
-      showStatus("");
-      return;
-    }
-    const extension = file.name.split(".").pop().toLowerCase();
-    if (!["pdf", "zpl"].includes(extension) || file.size > 20 * 1024 * 1024) {
-      setFile(null);
-      showStatus(extension === "pdf" || extension === "zpl"
-        ? "Файл перевищує дозволений розмір 20 МіБ."
-        : "Оберіть файл із розширенням PDF або ZPL.", "error");
-      return;
-    }
-    document.querySelector("#file-name").textContent = file.name;
-    document.querySelector("#file-size").textContent = sizeText(file.size);
-    document.querySelector("#file-type").textContent = extension.toUpperCase();
-    fileCard.hidden = false;
-    printButton.disabled = false;
-    printButton.firstElementChild.textContent = "Підготувати етикетку";
-    showStatus(extension === "zpl" ? "Готовий ZPL-файл буде переданий як є." : "");
+  const buttonText = (text) => { printButton.firstElementChild.textContent = text; };
+  const refreshControls = () => {
+    printButton.disabled = !selectedFile || preparing || sending || saving || uncertain;
+    fileInput.disabled = sending;
+    removeButton.disabled = sending;
+    saveButton.disabled = saving || sending;
   };
+  const jobPath = (job) => "/jobs/" + encodeURIComponent(job.id);
   const postJson = async (path, body) => {
     const response = await fetch(path, {
       method: "POST",
@@ -56,24 +44,82 @@
       body: JSON.stringify(body),
       cache: "no-store",
     });
+    return readResponse(response);
+  };
+  const readResponse = async (response) => {
     const payload = await response.json();
     if (!response.ok) {
       const error = new Error(payload.error || "Запит не виконано.");
       error.state = payload.state;
+      error.printer = payload.printer;
       throw error;
     }
     return payload;
   };
+  const discard = (job) => {
+    if (job) postJson(jobPath(job) + "/discard", {}).catch(() => {
+      // The server also removes abandoned jobs when their lifetime expires.
+    });
+  };
+  const clearJob = () => {
+    selectionVersion += 1;
+    discard(activeJob);
+    activeJob = null;
+    previewPages.replaceChildren();
+    previewSection.hidden = true;
+    buttonText("Підготувати етикетку");
+  };
+  const setFile = (file) => {
+    clearJob();
+    uncertain = false;
+    const extension = file?.name.split(".").pop().toLowerCase();
+    const isLabel = /\.(pdf|zpl)$/i.test(file?.name || "");
+    const tooLarge = file && file.size > 20 * 1024 * 1024;
+    selectedFile = isLabel && !tooLarge ? file : null;
+    fileCard.hidden = !selectedFile;
+    if (selectedFile) {
+      document.querySelector("#file-name").textContent = file.name;
+      document.querySelector("#file-size").textContent = sizeText(file.size);
+      document.querySelector("#file-type").textContent = extension.toUpperCase();
+      showStatus(extension === "zpl" ? "Готовий ZPL-файл буде переданий як є." : "");
+    } else if (file) {
+      fileInput.value = "";
+      showStatus(isLabel
+        ? "Файл перевищує дозволений розмір 20 МіБ."
+        : "Оберіть файл із розширенням PDF або ZPL.", "error");
+    } else {
+      showStatus("");
+    }
+    refreshControls();
+  };
+  const applyPrinter = (printer) => {
+    profileRevision = printer.revision;
+    document.querySelector("#printer-label").textContent = printer.name;
+    document.querySelector("#printer-address").textContent = printer.host;
+    document.querySelector("#connection-dot").classList.remove("offline");
+    document.querySelector("#connection-dot").setAttribute("aria-label", "Налаштований профіль");
+    for (const field of ["name", "host", "port", "dpi"]) {
+      settings.elements.namedItem(field).value = String(printer[field]);
+    }
+  };
+  const showProfileChange = (error) => {
+    clearJob();
+    if (error.printer) applyPrinter(error.printer);
+    showStatus(error.message, "error");
+  };
 
-  fileInput.addEventListener("change", () => setFile(fileInput.files[0] || null));
-  document.querySelector("#remove-file").addEventListener("click", () => {
+  fileInput.addEventListener("change", () => {
+    if (!sending) setFile(fileInput.files[0] || null);
+  });
+  removeButton.addEventListener("click", () => {
+    if (sending) return;
     fileInput.value = "";
     setFile(null);
   });
   for (const eventName of ["dragenter", "dragover"]) {
     dropZone.addEventListener(eventName, (event) => {
       event.preventDefault();
-      dropZone.classList.add("dragging");
+      if (!sending) dropZone.classList.add("dragging");
     });
   }
   for (const eventName of ["dragleave", "drop"]) {
@@ -82,7 +128,11 @@
       dropZone.classList.remove("dragging");
     });
   }
-  dropZone.addEventListener("drop", (event) => setFile(event.dataTransfer.files[0] || null));
+  dropZone.addEventListener("drop", (event) => {
+    if (sending) return;
+    fileInput.value = "";
+    setFile(event.dataTransfer.files[0] || null);
+  });
   settingsToggle.addEventListener("click", () => {
     const expanded = settingsToggle.getAttribute("aria-expanded") === "true";
     settingsToggle.setAttribute("aria-expanded", String(!expanded));
@@ -90,6 +140,9 @@
   });
   settings.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (saving || sending) return;
+    saving = true;
+    refreshControls();
     const values = new FormData(settings);
     try {
       const saved = await postJson("/settings/printer", {
@@ -98,103 +151,127 @@
         port: Number(values.get("port")),
         dpi: Number(values.get("dpi")),
       });
-      document.querySelector("#printer-label").textContent = saved.name;
-      document.querySelector("#printer-address").textContent = values.get("host");
-      document.querySelector("#connection-dot").classList.remove("offline");
-      document.querySelector("#connection-dot").setAttribute("aria-label", "Налаштований профіль");
-      showStatus("Профіль збережено. Роздільність: " + saved.dpi + " dpi.", "success");
+      const changed = saved.printer.revision !== profileRevision;
+      if (changed) clearJob();
+      applyPrinter(saved.printer);
+      showStatus(changed && selectedFile
+        ? "Профіль збережено. Підготуйте файл для цього принтера."
+        : "Профіль збережено. Роздільність: " + saved.printer.dpi + " dpi.", "success");
     } catch (error) {
       showStatus(error.message, "error");
+    } finally {
+      saving = false;
+      refreshControls();
     }
   });
 
-  printButton.addEventListener("click", async () => {
-    if (preparing) return;
-    if (!activeJob) {
-      if (!selectedFile) return;
-      if (selectedFile.name.toLowerCase().endsWith(".zpl")
-          && !window.confirm("Цей довірений ZPL-файл може містити команди принтера. Передати його як є?")) {
-        return;
-      }
-      preparing = true;
-      printButton.disabled = true;
-      printButton.firstElementChild.textContent = "Готуємо файл…";
-      showStatus("Файл готується. Передача на принтер ще не почалася.");
-      try {
-        const response = await fetch("/jobs", {
-          method: "POST",
-          headers: {
-            "X-CSRF-Token": csrf,
-            "X-Filename": encodeURIComponent(selectedFile.name),
-            "Content-Type": "application/octet-stream",
-          },
-          body: selectedFile,
-          cache: "no-store",
-        });
-        const payload = await response.json();
-        if (!response.ok) throw new Error(payload.error || "Не вдалося підготувати файл.");
-        activeJob = payload;
-        if (payload.type === "pdf") {
-          previewPages.replaceChildren(...Array.from({ length: payload.pages }, (_, index) => {
-            const image = document.createElement("img");
-            image.src = "/jobs/" + encodeURIComponent(payload.id) + "/preview/" + (index + 1);
-            image.alt = "Попередній перегляд етикетки " + (index + 1);
-            return image;
-          }));
-          const countText = payload.pages === 1 ? "сторінка" : "сторінок";
-          pageCount.textContent = payload.pages + " " + countText + " · "
-            + payload.width_dots + " × " + payload.height_dots + " точок · "
-            + payload.dpi + " dpi";
-          previewSection.hidden = false;
-        } else {
-          pageCount.textContent = "Готовий ZPL-файл";
-          previewSection.hidden = false;
-        }
-        printButton.firstElementChild.textContent = payload.pages > 1
-          ? "Друкувати " + payload.pages + " етикетки"
-          : "Друкувати етикетку";
-        printButton.disabled = false;
-        showStatus(payload.type === "zpl"
-          ? "Файл перевірено. Підтвердьте передачу на принтер."
-          : "Перевірте попередній перегляд і підтвердьте передачу на принтер.");
-      } catch (error) {
-        printButton.firstElementChild.textContent = "Підготувати етикетку";
-        showStatus(error.message, "error");
-      } finally {
-        preparing = false;
-        printButton.disabled = !selectedFile;
-      }
+  const showPrepared = (job) => {
+    activeJob = job;
+    const {printer} = job;
+    jobPrinter.textContent = "Принтер: " + printer.name + " · " + printer.host + " · TCP " + printer.port;
+    if (job.type === "pdf") {
+      previewPages.replaceChildren(...Array.from({ length: job.pages }, (_, index) => {
+        const image = document.createElement("img");
+        image.src = jobPath(job) + "/preview/" + (index + 1);
+        image.alt = "Попередній перегляд етикетки " + (index + 1);
+        return image;
+      }));
+      pageCount.textContent = job.pages + " · " + job.width_dots + " × " + job.height_dots
+        + " точок · " + job.dpi + " dpi";
+    } else {
+      pageCount.textContent = "Готовий ZPL-файл";
+    }
+    previewSection.hidden = false;
+    buttonText(job.pages > 1 ? "Друкувати (" + job.pages + ")" : "Друкувати етикетку");
+    showStatus(job.type === "zpl"
+      ? "Підтвердьте передачу довіреного ZPL на показаний принтер."
+      : "Перевірте етикетки та принтер і підтвердьте передачу.");
+  };
+  const prepare = async () => {
+    const file = selectedFile;
+    const version = selectionVersion;
+    if (file.name.toLowerCase().endsWith(".zpl")
+        && !window.confirm("Цей довірений ZPL-файл може містити команди принтера. Підготувати для передачі?")) {
       return;
     }
-
-    printButton.disabled = true;
-    printButton.firstElementChild.textContent = "Передаємо…";
-    showStatus("З’єднуємось із принтером. Не повторюйте завдання.");
+    preparing = true;
+    refreshControls();
+    buttonText("Готуємо файл…");
+    showStatus("Файл готується.");
     try {
-      const result = await postJson("/jobs/" + encodeURIComponent(activeJob.id) + "/print", {});
-      if (result.state === "sent") {
-        showStatus("Передачу завершено. Перевірте етикетку на принтері.", "success");
-        activeJob = null;
-        printButton.firstElementChild.textContent = "Готово";
-        selectedFile = null;
-        fileInput.value = "";
-        fileCard.hidden = true;
+      const response = await fetch("/jobs", {
+        method: "POST",
+        headers: {
+          "X-CSRF-Token": csrf,
+          "X-Filename": encodeURIComponent(file.name),
+          "X-Printer-Revision": profileRevision,
+          "Content-Type": "application/octet-stream",
+        },
+        body: file,
+        cache: "no-store",
+      });
+      const job = await readResponse(response);
+      if (version === selectionVersion && job.printer.revision === profileRevision) {
+        showPrepared(job);
       } else {
-        showStatus("Завдання вже передається. Перевірте його стан.", "success");
-        printButton.firstElementChild.textContent = "Передається…";
+        discard(job);
       }
     } catch (error) {
-      if (error.state === "connection_failed" || error.state === "printer_busy") {
-        const message = error.state === "printer_busy"
-          ? "Інше завдання передається на принтер. Спробуйте ще раз за мить."
-          : "З’єднання не встановлено. Перевірте адресу й доступність принтера. Завдання можна повторити.";
-        showStatus(message, "error");
-        printButton.firstElementChild.textContent = "Повторити передачу";
-        printButton.disabled = false;
+      if (version !== selectionVersion) return;
+      if (error.state === "profile_changed") {
+        showProfileChange(error);
       } else {
-        showStatus("Результат передачі невідомий. Перевірте принтер перед повторним друком.", "error");
-        printButton.firstElementChild.textContent = "Перевірити принтер";
+        buttonText("Підготувати етикетку");
+        showStatus(error.message, "error");
       }
+    } finally {
+      preparing = false;
+      refreshControls();
     }
+  };
+  const print = async () => {
+    sending = true;
+    refreshControls();
+    buttonText("Передаємо…");
+    showStatus("З’єднуємось із принтером. Не повторюйте завдання.");
+    try {
+      const result = await postJson(jobPath(activeJob) + "/print", {});
+      if (result.state === "sent") {
+        activeJob = null;
+        fileInput.value = "";
+        setFile(null);
+        buttonText("Готово");
+        showStatus("Передачу завершено. Перевірте етикетку на принтері.", "success");
+      } else {
+        uncertain = true;
+        buttonText("Передається…");
+        showStatus("Завдання вже передається. Перевірте принтер.");
+      }
+    } catch (error) {
+      if (error.state === "profile_changed") {
+        showProfileChange(error);
+      } else if (error.state === "connection_failed" || error.state === "printer_busy") {
+        showStatus(error.state === "printer_busy"
+          ? "Інше завдання передається на принтер. Спробуйте ще раз за мить."
+          : "З’єднання не встановлено. Перевірте адресу й доступність принтера. Завдання можна повторити.", "error");
+        buttonText("Повторити передачу");
+      } else if (error.state === "preparation_failed" || error.state === "expired") {
+        clearJob();
+        showStatus("Підготовлене завдання недоступне. Підготуйте файл повторно.", "error");
+      } else {
+        uncertain = true;
+        showStatus("Результат передачі невідомий. Перевірте принтер перед повторним друком.", "error");
+        buttonText("Перевірте принтер");
+      }
+    } finally {
+      sending = false;
+      refreshControls();
+    }
+  };
+
+  printButton.addEventListener("click", async () => {
+    if (!selectedFile || preparing || sending || saving || uncertain) return;
+    if (activeJob) await print();
+    else await prepare();
   });
 })();

@@ -2,7 +2,14 @@
 
 | План | Статус |
 |---|---|
-| [Графічний друк PDF і ZPL на Zebra](02-in-progress/2026-12-24-zebra-print-mvp.md) | IN_PROGRESS |
+| [Графічний друк PDF і ZPL на Zebra](03-implemented/2026-12-24-zebra-print-mvp.md) | IMPLEMENTED |
+| [Модальні підтвердження у вебінтерфейсі](01-pending/2026-12-24-custom-confirmation-dialogs.md) | READY |
+| [Шість мов вебінтерфейсу](01-pending/2026-12-24-web-localization.md) | READY |
+| [Черга друку PDF і ZPL](01-pending/2026-12-24-mixed-print-queue.md) | DRAFT |
+| [Ярлик Zebra Print для Linux](01-pending/2026-12-24-linux-desktop-launcher.md) | READY |
+| [Розміри носія та редактор етикеток](01-pending/2026-12-24-media-profiles-and-label-editor.md) | DRAFT |
+
+Порядок розвитку вебінтерфейсу — модальні підтвердження, локалізація, черга. Ярлик Linux можна впроваджувати паралельно. У майбутньому профілі носія передують редактору. Залежності від стабілізації MVP вказано в кожному плані.
 
 - `01-pending/` — нові плани й плани, реалізація яких ще не стартувала.
 - `02-in-progress/` — реалізація, FIX REVIEW або потрібні локальні перевірки в роботі.

@@ -5,6 +5,7 @@ import json
 import re
 import socket
 import threading
+from contextlib import contextmanager
 
 from zebra_print.app import LocalPrintServer
 
@@ -16,6 +17,54 @@ def _http_request(server, method, path, body=b"", headers=None):
     result = response.status, response.read(), dict(response.getheaders())
     connection.close()
     return result
+
+
+@contextmanager
+def _running_server(tmp_path):
+    server = LocalPrintServer(("127.0.0.1", 0), tmp_path / "settings.json", tmp_path / "jobs")
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        serving.join(timeout=2)
+
+
+def _session_headers(server):
+    status, page, headers = _http_request(server, "GET", "/")
+    assert status == 200
+    cookie = headers["Set-Cookie"].split(";", 1)[0]
+    csrf = re.search(rb'<meta name="csrf-token" content="([^"]+)"', page).group(1).decode()
+    return {"Cookie": cookie, "Origin": f"http://127.0.0.1:{server.server_port}", "X-CSRF-Token": csrf}
+
+
+def _save_printer(server, headers, name, port):
+    status, body, _ = _http_request(
+        server, "POST", "/settings/printer",
+        json.dumps({"name": name, "host": "127.0.0.1", "port": port, "dpi": 203}).encode(),
+        {**headers, "Content-Type": "application/json"},
+    )
+    assert status == 200
+    return json.loads(body)["printer"]
+
+
+def _upload(server, headers, revision, payload=b"^XA^XZ"):
+    status, body, _ = _http_request(
+        server, "POST", "/jobs", payload,
+        {**headers, "Content-Type": "application/octet-stream", "X-Filename": "fixture.zpl",
+         "X-Printer-Revision": revision},
+    )
+    return status, json.loads(body)
+
+
+def _job_action(server, headers, job_id, action="print"):
+    status, body, _ = _http_request(
+        server, "POST", f"/jobs/{job_id}/{action}", b"{}",
+        {**headers, "Content-Type": "application/json"},
+    )
+    return status, json.loads(body)
 
 
 def test_http_session_settings_and_zpl_print(tmp_path):
@@ -47,7 +96,7 @@ def test_http_session_settings_and_zpl_print(tmp_path):
             {"name": "Fixture", "host": "127.0.0.1", "port": printer_port, "dpi": 203}
         ).encode()
         common = {"Cookie": cookie, "Origin": f"http://127.0.0.1:{server.server_address[1]}", "X-CSRF-Token": csrf}
-        status, _, _ = _http_request(
+        status, saved, _ = _http_request(
             server,
             "POST",
             "/settings/printer",
@@ -61,7 +110,8 @@ def test_http_session_settings_and_zpl_print(tmp_path):
             "POST",
             "/jobs",
             payload,
-            {**common, "Content-Type": "application/octet-stream", "X-Filename": "fixture.zpl"},
+            {**common, "Content-Type": "application/octet-stream", "X-Filename": "fixture.zpl",
+             "X-Printer-Revision": json.loads(saved)["printer"]["revision"]},
         )
         assert status == 201
         job_id = json.loads(created)["id"]
@@ -77,6 +127,8 @@ def test_http_session_settings_and_zpl_print(tmp_path):
         receiving.join(timeout=3)
         assert bytes(captured) == payload
         assert _http_request(server, "GET", f"/jobs/{job_id}")[0] == 404
+        assert _job_action(server, common, job_id)[1]["job"] == {"id": job_id, "state": "sent"}
+        assert not (tmp_path / "jobs" / job_id).exists()
     finally:
         server.shutdown()
         server.server_close()
@@ -186,3 +238,53 @@ def test_upload_rejected_before_body_read_closes_connection(tmp_path):
         server.shutdown()
         server.server_close()
         serving.join(timeout=2)
+
+
+def test_stale_tab_neither_prepares_nor_prints_to_wrong_printer(tmp_path):
+    with _running_server(tmp_path) as server, socket.socket() as a, socket.socket() as b:
+        for sink in (a, b):
+            sink.bind(("127.0.0.1", 0))
+            sink.listen()
+            sink.setblocking(False)
+
+        tab_one, tab_two = _session_headers(server), _session_headers(server)
+        printer_a = _save_printer(server, tab_one, "Fixture A", a.getsockname()[1])
+        code, old_job = _upload(server, tab_one, printer_a["revision"])
+        assert code == 201 and old_job["printer"] == printer_a
+
+        printer_b = _save_printer(server, tab_two, "Fixture B", b.getsockname()[1])
+        assert _save_printer(server, tab_two, "Fixture B", b.getsockname()[1]) == printer_b
+        status, stale = _upload(server, tab_one, printer_a["revision"])
+        assert status == 409 and stale["printer"] == printer_b
+        assert _job_action(server, tab_two, old_job["id"])[0] == 404
+        status, rejected = _job_action(server, tab_one, old_job["id"])
+        assert status == 409 and rejected["printer"] == printer_b
+        assert not (tmp_path / "jobs" / old_job["id"]).exists()
+        for sink in (a, b):
+            try:
+                unexpected, _ = sink.accept()
+            except BlockingIOError:
+                continue
+            unexpected.close()
+            raise AssertionError("A stale job reached a TCP receiver")
+
+        expected = b"^XA^FDsecond synthetic label^FS^XZ"
+        status, fresh = _upload(server, tab_one, printer_b["revision"], expected)
+        assert status == 201 and fresh["printer"] == printer_b
+        assert _job_action(server, tab_one, fresh["id"])[1]["state"] == "sent"
+        b.settimeout(2)
+        connection, _ = b.accept()
+        with connection, connection.makefile("rb") as stream:
+            assert stream.read() == expected
+
+
+def test_discard_is_scoped_to_owner_and_removes_ready_payload(tmp_path):
+    with _running_server(tmp_path) as server:
+        owner, other = _session_headers(server), _session_headers(server)
+        printer = _save_printer(server, owner, "Fixture", 9100)
+        status, job = _upload(server, owner, printer["revision"])
+        assert status == 201
+        assert _job_action(server, other, job["id"], "discard")[0] == 404
+        assert _job_action(server, owner, job["id"], "discard")[0] == 200
+        assert not (tmp_path / "jobs" / job["id"]).exists()
+        assert _job_action(server, owner, job["id"])[0] == 404

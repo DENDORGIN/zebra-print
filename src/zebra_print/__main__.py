@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import argparse
 import logging
+import signal
 
 from zebra_print.app import run
+
+
+def _terminate(_signum, _frame) -> None:
+    raise KeyboardInterrupt
 
 
 def main() -> None:
@@ -12,6 +17,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    signal.signal(signal.SIGTERM, _terminate)
     run(args.host, args.port)
 
 

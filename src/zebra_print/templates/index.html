@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="__CSRF_TOKEN__">
+  <meta name="printer-revision" content="__PRINTER_REVISION__">
   <title>Zebra Print</title>
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/app.js" defer></script>
@@ -28,7 +29,7 @@
           <input id="label-file" type="file" accept=".pdf,.PDF,.zpl,.ZPL,application/pdf">
         </label>
         <div id="file-card" class="file-card" hidden><div class="file-type" id="file-type">PDF</div><div class="file-details"><strong id="file-name"></strong><span id="file-size"></span></div><button id="remove-file" class="icon-button" type="button" aria-label="Прибрати файл">×</button></div>
-        <section id="preview-section" class="preview-section" hidden><div class="preview-heading"><h3>Попередній перегляд</h3><span id="page-count"></span></div><div id="preview-pages" class="preview-pages"></div></section>
+        <section id="preview-section" class="preview-section" hidden><div class="preview-heading"><h3>Підготовлене завдання</h3><span id="page-count"></span></div><p id="job-printer" class="job-printer"></p><div id="preview-pages" class="preview-pages"></div></section>
         <div class="print-actions"><button id="print-button" class="primary-button" type="button" disabled><span>Підготувати етикетку</span><span aria-hidden="true">→</span></button><p id="status" class="status" role="status" aria-live="polite"></p></div>
       </section>
       <aside class="panel printer-panel" aria-labelledby="printer-heading">

@@ -14,12 +14,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from zebra_print.jobs import JobStore
+from zebra_print.jobs import MAX_UPLOAD_BYTES, JobStore, PrintJob
 from zebra_print.pdf import convert_pdf
 from zebra_print.profiles import PrinterProfile, config_path, load_profile, profile_from_data, save_profile
 
 logger = logging.getLogger("zebra_print")
-MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
 
 
@@ -27,18 +26,44 @@ def _read_static(name: str) -> bytes:
     return (Path(__file__).parent / "static" / name).read_bytes()
 
 
+def _printer_payload(profile: PrinterProfile, revision: str) -> dict[str, object]:
+    return {"name": profile.name, "host": profile.host, "port": profile.port, "dpi": profile.dpi,
+            "revision": revision}
+
+
 class LocalPrintServer(ThreadingHTTPServer):
-    daemon_threads = True
+    daemon_threads = False
     request_queue_size = 8
 
     def __init__(self, address: tuple[str, int], config: Path, workdir: Path) -> None:
         super().__init__(address, PrintHandler)
+        try:
+            self.profile = load_profile(config)
+            self.job_store = JobStore(workdir)
+        except BaseException:
+            super().server_close()
+            raise
         self.config_path = config
-        self.profile = load_profile(config)
-        self.job_store = JobStore(workdir)
+        self.profile_revision = secrets.token_urlsafe(24) if self.profile else ""
         self.sessions: dict[str, tuple[str, float]] = {}
         self.session_lock = threading.Lock()
-        self.convert_lock = threading.Lock()
+        self.upload_lock = threading.Lock()
+
+    def profile_snapshot(self) -> tuple[PrinterProfile | None, str]:
+        with self.job_store.lock:
+            return self.profile, self.profile_revision
+
+    def update_profile(self, profile: PrinterProfile) -> dict[str, object]:
+        with self.job_store.lock:
+            save_profile(self.config_path, profile)
+            if profile != self.profile:
+                self.profile = profile
+                self.profile_revision = secrets.token_urlsafe(24)
+            return _printer_payload(profile, self.profile_revision)
+
+    def matches_profile(self, job: PrintJob) -> bool:
+        # Called under the store lock, at the same point as send admission.
+        return job.profile_revision == self.profile_revision
 
     def get_session(self, token: str) -> str | None:
         with self.session_lock:
@@ -59,13 +84,16 @@ class LocalPrintServer(ThreadingHTTPServer):
         return token, csrf
 
     def server_close(self) -> None:
-        self.job_store.close()
-        super().server_close()
+        try:
+            super().server_close()
+        finally:
+            self.job_store.close()
 
 
 class PrintHandler(BaseHTTPRequestHandler):
     server: LocalPrintServer
     protocol_version = "HTTP/1.1"
+    timeout = 5
 
     def log_message(self, format: str, *args: object) -> None:
         logger.info("client=%s " + format, self.client_address[0], *args)
@@ -79,8 +107,7 @@ class PrintHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         self.send_header("X-Frame-Options", "DENY")
-        if self.close_connection:
-            self.send_header("Connection", "close")
+        self.send_header("Connection", "close")
         if extra:
             for name, value in extra.items():
                 self.send_header(name, value)
@@ -93,11 +120,9 @@ class PrintHandler(BaseHTTPRequestHandler):
     def _json_body(self) -> dict[str, object] | None:
         content_type = self.headers.get("Content-Type", "")
         if not content_type.startswith("application/json"):
-            self.close_connection = True
             return None
         length = self._content_length()
         if length is None or length > 16 * 1024:
-            self.close_connection = True
             return None
         try:
             value = json.loads(self.rfile.read(length))
@@ -145,35 +170,39 @@ class PrintHandler(BaseHTTPRequestHandler):
     def _authorize_change(self) -> str | None:
         if not self._host_allowed():
             logger.warning("change rejected: host")
-            self.close_connection = True
             return None
         if not self._origin_allowed():
             logger.warning("change rejected: origin")
-            self.close_connection = True
             return None
         token, csrf, _ = self._session()
         supplied = self.headers.get("X-CSRF-Token", "")
         if not token or not csrf:
             logger.warning("change rejected: session")
-            self.close_connection = True
             return None
         if not secrets.compare_digest(csrf, supplied):
             logger.warning("change rejected: csrf")
-            self.close_connection = True
             return None
         return token
 
-    def _job_payload(self, job) -> dict[str, object]:
-        return {
-            "id": job.identifier,
-            "filename": job.filename,
-            "type": job.file_type,
-            "pages": job.page_count,
-            "state": job.state,
-            "dpi": job.profile.dpi,
-            "width_dots": job.profile.width_dots,
-            "height_dots": job.profile.height_dots,
-        }
+    def _job_payload(self, job: PrintJob) -> dict[str, object]:
+        with self.server.job_store.lock:
+            payload: dict[str, object] = {"id": job.identifier, "state": job.state}
+            profile = job.profile
+            if profile is not None:
+                payload.update(
+                    filename=job.filename, type=job.file_type, pages=job.page_count,
+                    dpi=profile.dpi, width_dots=profile.width_dots, height_dots=profile.height_dots,
+                    printer=_printer_payload(profile, job.profile_revision),
+                )
+            return payload
+
+    def _profile_changed(self) -> None:
+        profile, revision = self.server.profile_snapshot()
+        self._json(409, {
+            "state": "profile_changed",
+            "error": "Профіль принтера змінився. Підготуйте файл повторно.",
+            "printer": _printer_payload(profile, revision) if profile else None,
+        })
 
     def do_GET(self) -> None:
         if not self._host_allowed():
@@ -188,9 +217,10 @@ class PrintHandler(BaseHTTPRequestHandler):
             return
         if path == "/":
             _, csrf, cookie = self._session(create=True)
-            profile = self.server.profile
+            profile, revision = self.server.profile_snapshot()
             template = (Path(__file__).parent / "templates" / "index.html").read_text(encoding="utf-8")
             page = template.replace("__CSRF_TOKEN__", csrf or "")
+            page = page.replace("__PRINTER_REVISION__", revision)
             page = page.replace("__PRINTER_LABEL__", html.escape(profile.name if profile else "Принтер не налаштовано"))
             page = page.replace("__PRINTER_NAME__", html.escape(profile.name if profile else ""))
             page = page.replace("__PRINTER_ADDRESS__", html.escape(profile.host if profile else "Додайте IP-адресу в налаштуваннях"))
@@ -212,11 +242,10 @@ class PrintHandler(BaseHTTPRequestHandler):
             except ValueError:
                 page_number = 0
             job = self.server.job_store.get(pieces[1], token or "")
-            if job and job.file_type == "pdf" and 1 <= page_number <= job.page_count:
-                preview = job.directory / f"page-{page_number:03}.png"
-                if preview.is_file():
-                    self._send(200, preview.read_bytes(), "image/png")
-                    return
+            preview = self.server.job_store.read_preview(job, page_number) if job else None
+            if preview is not None:
+                self._send(200, preview, "image/png")
+                return
             self._json(HTTPStatus.NOT_FOUND, {"error": "Попередній перегляд не знайдено."})
             return
         if len(pieces) == 2 and pieces[0] == "jobs":
@@ -242,62 +271,73 @@ class PrintHandler(BaseHTTPRequestHandler):
                 return
             try:
                 profile = profile_from_data(data)
-                save_profile(self.server.config_path, profile)
+                printer = self.server.update_profile(profile)
             except (ValueError, OSError) as exc:
                 self._json(400, {"error": str(exc) or "Не вдалося зберегти налаштування."})
                 return
-            self.server.profile = profile
-            self._json(200, {"ok": True, "name": profile.name, "dpi": profile.dpi})
+            self._json(200, {"ok": True, "name": profile.name, "dpi": profile.dpi, "printer": printer})
             return
         if path == "/jobs":
             self._create_job(token)
             return
         pieces = path.strip("/").split("/")
-        if len(pieces) == 3 and pieces[0] == "jobs" and pieces[2] == "print":
+        if len(pieces) == 3 and pieces[0] == "jobs" and pieces[2] in {"print", "discard"}:
             if self._json_body() is None:
                 self._json(400, {"error": "Некоректне підтвердження друку."})
                 return
             job = self.server.job_store.get(pieces[1], token)
             if not job:
-                self._json(404, {"error": "Завдання не знайдено."})
+                self._json(404, {"state": "expired", "error": "Завдання не знайдено."})
                 return
-            state = self.server.job_store.print_job(job)
-            status = 200 if state in {"sent", "sending"} else 503
+            if pieces[2] == "discard":
+                self.server.job_store.discard(job)
+                self._json(200, {"ok": True})
+                return
+            state = self.server.job_store.print_job(job, self.server.matches_profile)
+            if state == "profile_changed":
+                self._profile_changed()
+                return
+            status = {"sent": 200, "sending": 200, "preparation_failed": 422, "expired": 404}.get(state, 503)
             self._json(status, {"state": state, "job": self._job_payload(job)})
             return
-        self.close_connection = True
         self._json(404, {"error": "Сторінку не знайдено."})
 
     def _create_job(self, token: str) -> None:
+        if not self.server.upload_lock.acquire(blocking=False):
+            self._json(429, {"error": "Зараз готується інше завдання. Спробуйте пізніше."})
+            return
+        try:
+            self._prepare_job(token)
+        finally:
+            self.server.upload_lock.release()
+
+    def _prepare_job(self, token: str) -> None:
         length = self._content_length()
         if length is None:
-            self.close_connection = True
             self._json(411, {"error": "Не вдалося визначити розмір файлу."})
             return
         if not 1 <= length <= MAX_UPLOAD_BYTES:
-            self.close_connection = True
             self._json(413, {"error": "Файл перевищує дозволений розмір 20 МіБ."})
             return
-        profile = self.server.profile
+        profile, revision = self.server.profile_snapshot()
         if not profile:
-            self.close_connection = True
             self._json(409, {"error": "Спочатку налаштуйте принтер."})
+            return
+        if self.headers.get("X-Printer-Revision") != revision:
+            self._profile_changed()
             return
         try:
             filename = unquote(self.headers.get("X-Filename", "label"), errors="strict").strip()
         except UnicodeDecodeError:
-            self.close_connection = True
             self._json(400, {"error": "Некоректна назва файлу."})
             return
         filename = Path(filename.replace("\\", "/")).name[:255]
         extension = Path(filename).suffix.lower()
         if extension not in {".pdf", ".zpl"}:
-            self.close_connection = True
             self._json(400, {"error": "Оберіть PDF або ZPL файл."})
             return
         contents = self.rfile.read(length)
         if len(contents) != length:
-            self.close_connection = True
             self._json(400, {"error": "Не вдалося повністю отримати файл."})
             return
         file_type = "pdf" if extension == ".pdf" else "zpl"
@@ -309,9 +349,6 @@ class PrintHandler(BaseHTTPRequestHandler):
             return
 
         def convert(source: Path, directory: Path, selected_profile: PrinterProfile) -> int:
-            if file_type == "zpl":
-                (directory / "page-001.zpl").write_bytes(source.read_bytes())
-                return 1
             return convert_pdf(
                 source,
                 directory,
@@ -320,11 +357,10 @@ class PrintHandler(BaseHTTPRequestHandler):
                 os.environ.get("PDFTOPPM", "pdftoppm"),
             )
 
-        if not self.server.convert_lock.acquire(blocking=False):
-            self._json(429, {"error": "Зараз готується інше завдання. Спробуйте пізніше."})
-            return
         try:
-            job = self.server.job_store.create(token, profile, filename, file_type, contents, convert)
+            job = self.server.job_store.create(
+                token, profile, filename, file_type, contents, convert, profile_revision=revision
+            )
         except OverflowError as exc:
             self._json(429, {"error": str(exc)})
             return
@@ -332,14 +368,11 @@ class PrintHandler(BaseHTTPRequestHandler):
             logger.warning("job preparation failed type=%s", file_type)
             self._json(400, {"error": str(exc) or "Не вдалося підготувати файл."})
             return
-        finally:
-            self.server.convert_lock.release()
         self._json(201, self._job_payload(job))
 
 
 def run(host: str = "127.0.0.1", port: int = 8765) -> None:
-    container_bind = host == "0.0.0.0" and os.environ.get("ZEBRA_PRINT_CONTAINER") == "1"
-    if host != "127.0.0.1" and not container_bind:
+    if host != "127.0.0.1":
         raise ValueError("Інтерфейс Zebra Print приймає локальні підключення.")
     base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
     workdir = Path(os.environ.get("ZEBRA_PRINT_WORKDIR", base / "zebra-print" / "jobs"))

@@ -94,21 +94,21 @@ def fit_page(source: Path, profile: PrinterProfile) -> Image.Image:
     return canvas
 
 
+def label_bitmap(image: Image.Image) -> Image.Image:
+    return image.point([0 if value < BLACK_THRESHOLD else 255 for value in range(256)], mode="1")
+
+
 def image_to_zpl(image: Image.Image) -> bytes:
+    if image.mode != "1":
+        image = label_bitmap(image)
     width, height = image.size
     bytes_per_row = (width + 7) // 8
-    pixels = image.load()
-    raster = bytearray(bytes_per_row * height)
-    index = 0
-    for y in range(height):
-        for byte_x in range(bytes_per_row):
-            value = 0
-            for bit in range(8):
-                x = byte_x * 8 + bit
-                if x < width and pixels[x, y] < BLACK_THRESHOLD:
-                    value |= 1 << (7 - bit)
-            raster[index] = value
-            index += 1
+    # Pillow packs white as 1, while ZPL packs black as 1.
+    raster = bytearray(value ^ 0xFF for value in image.tobytes())
+    if width % 8:
+        last_byte_mask = 0xFF << (8 - width % 8)
+        for end_of_row in range(bytes_per_row - 1, len(raster), bytes_per_row):
+            raster[end_of_row] &= last_byte_mask
     max_rows = MAX_FIELD_BYTES // bytes_per_row
     fields: list[str] = []
     for start_row in range(0, height, max_rows):
@@ -124,8 +124,6 @@ def image_to_zpl(image: Image.Image) -> bytes:
         "^XA",
         f"^PW{width}",
         f"^LL{height}",
-        "^MNY",
-        "^MTD",
         *fields,
         "^PQ1",
         "^XZ",
@@ -155,7 +153,7 @@ def convert_pdf(
                     deadline - time.monotonic(),
                 )
                 try:
-                    image = fit_page(rendered, profile)
+                    image = label_bitmap(fit_page(rendered, profile))
                     if time.monotonic() >= deadline:
                         raise ValueError("Підготовка PDF перевищила ліміт часу.")
                     image.save(destination / f"page-{page_number:03}.png", format="PNG")
