@@ -1,0 +1,21 @@
+services:
+  zebra-print:
+    build: .
+    container_name: zebra-print
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - zebra-print-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    init: true
+
+volumes:
+  zebra-print-data:
+    name: zebra-print-data

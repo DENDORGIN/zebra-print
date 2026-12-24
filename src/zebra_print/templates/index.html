@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="__CSRF_TOKEN__">
+  <title>Zebra Print</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Zebra Print, головна сторінка"><span class="brand-mark" aria-hidden="true">Z</span><span>Zebra Print</span></a>
+      <span class="local-pill"><span aria-hidden="true"></span> Локальний режим</span>
+    </header>
+    <section class="intro">
+      <p class="eyebrow">ЕТИКЕТКИ · 100 × 150 ММ</p>
+      <h1>Підготувати до друку</h1>
+      <p class="intro-copy">Виберіть PDF або готовий ZPL-файл і надішліть його на Zebra у вашій мережі.</p>
+    </section>
+    <div class="workspace">
+      <section class="panel print-panel" aria-labelledby="file-heading">
+        <div class="panel-heading"><div class="step-number">01</div><div><h2 id="file-heading">Файл етикетки</h2><p>PDF або ZPL, до 20 МіБ</p></div></div>
+        <label id="drop-zone" class="drop-zone" for="label-file">
+          <span class="upload-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M4.5 15.5v3A1.5 1.5 0 006 20h12a1.5 1.5 0 001.5-1.5v-3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <strong>Оберіть файл</strong><span class="drop-subtitle">або перетягніть сюди</span><span class="file-types">PDF · ZPL</span>
+          <input id="label-file" type="file" accept=".pdf,.PDF,.zpl,.ZPL,application/pdf">
+        </label>
+        <div id="file-card" class="file-card" hidden><div class="file-type" id="file-type">PDF</div><div class="file-details"><strong id="file-name"></strong><span id="file-size"></span></div><button id="remove-file" class="icon-button" type="button" aria-label="Прибрати файл">×</button></div>
+        <section id="preview-section" class="preview-section" hidden><div class="preview-heading"><h3>Попередній перегляд</h3><span id="page-count"></span></div><div id="preview-pages" class="preview-pages"></div></section>
+        <div class="print-actions"><button id="print-button" class="primary-button" type="button" disabled><span>Підготувати етикетку</span><span aria-hidden="true">→</span></button><p id="status" class="status" role="status" aria-live="polite"></p></div>
+      </section>
+      <aside class="panel printer-panel" aria-labelledby="printer-heading">
+        <div class="panel-heading"><div class="step-number">02</div><div><h2 id="printer-heading">Принтер</h2><p>Мережевий профіль</p></div></div>
+        <div class="printer-card"><div class="printer-glyph" aria-hidden="true"><svg viewBox="0 0 40 40" fill="none"><path d="M10 15V6h20v9M10 29H7a3 3 0 01-3-3v-8a3 3 0 013-3h26a3 3 0 013 3v8a3 3 0 01-3 3h-3M10 24h20v12H10z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="31" cy="19" r="1.5" fill="currentColor"/></svg></div><div class="printer-info"><strong id="printer-label">__PRINTER_LABEL__</strong><span id="printer-address">__PRINTER_ADDRESS__</span></div><span id="connection-dot" class="connection-dot __PROFILE_CLASS__" aria-label="__PROFILE_LABEL__"></span></div>
+        <button id="settings-toggle" class="settings-toggle" type="button" aria-expanded="false" aria-controls="printer-settings"><span>Налаштувати принтер</span><span class="chevron" aria-hidden="true">⌄</span></button>
+        <form id="printer-settings" class="settings-form" hidden>
+          <label for="printer-name">Назва</label><input id="printer-name" name="name" maxlength="80" value="__PRINTER_NAME__" placeholder="Наприклад, Zebra пакування" autocomplete="off" required>
+          <label for="printer-host">IP-адреса або ім’я в мережі</label><input id="printer-host" name="host" maxlength="253" value="__PRINTER_HOST__" autocomplete="off" placeholder="192.168.1.50" required>
+          <div class="field-row"><div><label for="printer-port">TCP порт</label><input id="printer-port" name="port" inputmode="numeric" value="__PRINTER_PORT__" required></div><div><label for="printer-dpi">Роздільність</label><select id="printer-dpi" name="dpi"><option value="203">203 dpi</option><option value="300">300 dpi</option></select></div></div>
+          <button class="secondary-button" type="submit">Зберегти профіль</button>
+        </form>
+        <div class="spec-note"><span class="note-icon" aria-hidden="true">i</span><p>Для етикетки 100 × 150 мм роздільність має відповідати друкувальній головці. Перевірте налаштування свого Zebra.</p></div>
+      </aside>
+    </div>
+    <footer><span>Zebra Print</span><span>Завдання передаються лише з цього комп’ютера</span></footer>
+  </main>
+</body>
+</html>

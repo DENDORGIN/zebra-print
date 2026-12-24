@@ -1,0 +1,170 @@
+"""Bounded PDF raster conversion to one ZPL label per page."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from PIL import Image, ImageOps
+
+from zebra_print.profiles import PrinterProfile
+
+MAX_PAGES = 25
+MAX_RENDER_PIXELS = 24_000_000
+BLACK_THRESHOLD = 160
+MAX_FIELD_BYTES = 99_999
+PDFINFO_TIMEOUT = 5
+RENDER_TIMEOUT = 30
+CONVERSION_TIMEOUT = 30
+
+
+def pdf_page_count(pdf_path: Path, pdfinfo: str) -> int:
+    try:
+        completed = subprocess.run(
+            [pdfinfo, str(pdf_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=PDFINFO_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Перевірка PDF перевищила ліміт часу.") from exc
+    if completed.returncode != 0:
+        raise ValueError("Не вдалося прочитати PDF. Перевірте файл і пароль.")
+    pages = re.search(r"^Pages:\s+(\d+)\s*$", completed.stdout, re.MULTILINE)
+    encrypted = re.search(r"^Encrypted:\s+yes", completed.stdout, re.MULTILINE)
+    if not pages or encrypted:
+        raise ValueError("PDF пошкоджений, захищений паролем або має невідомий формат.")
+    count = int(pages.group(1))
+    if not 1 <= count <= MAX_PAGES:
+        raise ValueError(f"PDF має містити від 1 до {MAX_PAGES} сторінок.")
+    return count
+
+
+def _render_page(
+    pdf_path: Path, page_number: int, dpi: int, prefix: Path, pdftoppm: str, timeout: float
+) -> Path:
+    try:
+        completed = subprocess.run(
+            [
+                pdftoppm,
+                "-f",
+                str(page_number),
+                "-l",
+                str(page_number),
+                "-singlefile",
+                "-scale-to",
+                str(2400 if dpi == 203 else 3600),
+                "-png",
+                str(pdf_path),
+                str(prefix),
+            ],
+            capture_output=True,
+            check=False,
+            timeout=max(0.1, min(RENDER_TIMEOUT, timeout)),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Растеризація PDF перевищила ліміт часу.") from exc
+    if completed.returncode != 0:
+        raise ValueError("Не вдалося підготувати сторінку PDF до друку.")
+    result = prefix.with_suffix(".png")
+    if not result.is_file() or result.stat().st_size > 32 * 1024 * 1024:
+        result.unlink(missing_ok=True)
+        raise ValueError("Сторінка PDF перевищує дозволений розмір.")
+    return result
+
+
+def fit_page(source: Path, profile: PrinterProfile) -> Image.Image:
+    with Image.open(source) as opened:
+        if opened.width * opened.height > MAX_RENDER_PIXELS:
+            raise ValueError("Сторінка PDF перевищує ліміт розміру растра.")
+        page = ImageOps.exif_transpose(opened).convert("L")
+    if page.width > page.height:
+        page = page.rotate(90, expand=True)
+    label_size = (profile.width_dots, profile.height_dots)
+    page.thumbnail(label_size, Image.Resampling.LANCZOS)
+    canvas = Image.new("L", label_size, 255)
+    canvas.paste(
+        page,
+        ((profile.width_dots - page.width) // 2, (profile.height_dots - page.height) // 2),
+    )
+    return canvas
+
+
+def image_to_zpl(image: Image.Image) -> bytes:
+    width, height = image.size
+    bytes_per_row = (width + 7) // 8
+    pixels = image.load()
+    raster = bytearray(bytes_per_row * height)
+    index = 0
+    for y in range(height):
+        for byte_x in range(bytes_per_row):
+            value = 0
+            for bit in range(8):
+                x = byte_x * 8 + bit
+                if x < width and pixels[x, y] < BLACK_THRESHOLD:
+                    value |= 1 << (7 - bit)
+            raster[index] = value
+            index += 1
+    max_rows = MAX_FIELD_BYTES // bytes_per_row
+    fields: list[str] = []
+    for start_row in range(0, height, max_rows):
+        row_count = min(max_rows, height - start_row)
+        start = start_row * bytes_per_row
+        byte_count = row_count * bytes_per_row
+        chunk = raster[start : start + byte_count]
+        fields.append(
+            f"^FO0,{start_row}^GFA,{byte_count},{byte_count},{bytes_per_row},"
+            f"{chunk.hex().upper()}^FS"
+        )
+    commands = [
+        "^XA",
+        f"^PW{width}",
+        f"^LL{height}",
+        "^MNY",
+        "^MTD",
+        *fields,
+        "^PQ1",
+        "^XZ",
+    ]
+    return ("\n".join(commands) + "\n").encode("ascii")
+
+
+def convert_pdf(
+    pdf_path: Path, destination: Path, profile: PrinterProfile, pdfinfo: str, pdftoppm: str
+) -> int:
+    deadline = time.monotonic() + CONVERSION_TIMEOUT
+    count = pdf_page_count(pdf_path, pdfinfo)
+    if time.monotonic() >= deadline:
+        raise ValueError("Підготовка PDF перевищила ліміт часу.")
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="render-", dir=destination) as temporary:
+            temp_path = Path(temporary)
+            for page_number in range(1, count + 1):
+                prefix = temp_path / "page"
+                rendered = _render_page(
+                    pdf_path,
+                    page_number,
+                    profile.dpi,
+                    prefix,
+                    pdftoppm,
+                    deadline - time.monotonic(),
+                )
+                try:
+                    image = fit_page(rendered, profile)
+                    if time.monotonic() >= deadline:
+                        raise ValueError("Підготовка PDF перевищила ліміт часу.")
+                    image.save(destination / f"page-{page_number:03}.png", format="PNG")
+                    (destination / f"page-{page_number:03}.zpl").write_bytes(image_to_zpl(image))
+                finally:
+                    rendered.unlink(missing_ok=True)
+    except BaseException:
+        for artifact in destination.glob("page-*"):
+            artifact.unlink(missing_ok=True)
+        raise
+    return count
+
