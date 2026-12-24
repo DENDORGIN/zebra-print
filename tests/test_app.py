@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import http.client
+import html
 import json
 import re
 import socket
 import threading
 from contextlib import contextmanager
 
+from zebra_print import app as app_module
 from zebra_print.app import LocalPrintServer
+from zebra_print.i18n import LocalizedValueError
 
 
 def _http_request(server, method, path, body=b"", headers=None):
@@ -288,3 +291,165 @@ def test_discard_is_scoped_to_owner_and_removes_ready_payload(tmp_path):
         assert _job_action(server, owner, job["id"], "discard")[0] == 200
         assert not (tmp_path / "jobs" / job["id"]).exists()
         assert _job_action(server, owner, job["id"])[0] == 404
+
+
+def test_first_page_uses_supported_browser_language(tmp_path):
+    titles = {
+        "en": "Prepare for printing",
+        "pl": "Przygotuj do drukowania",
+        "de": "Zum Drucken vorbereiten",
+        "fr": "Préparer l’impression",
+        "es": "Preparar para imprimir",
+        "uk": "Підготувати до друку",
+    }
+    with _running_server(tmp_path) as server:
+        for language, title in titles.items():
+            status, body, _ = _http_request(
+                server, "GET", "/", headers={"Accept-Language": language}
+            )
+            assert status == 200
+            page = html.unescape(body.decode())
+            assert f'<html lang="{language}">' in page
+            assert title in page
+
+
+def test_language_negotiation_quality_order_and_invalid_preferences(tmp_path):
+    cases = [
+        ({"Accept-Language": "de-AT"}, "de"),
+        ({"Accept-Language": "ja, pl;q=0.8"}, "pl"),
+        ({"Accept-Language": "en;q=0.4, fr;q=0.9"}, "fr"),
+        ({"Accept-Language": "fr;q=0, uk;q=0.7"}, "uk"),
+        ({"Accept-Language": "xx, ??;q=1"}, "en"),
+        ({}, "en"),
+        ({"Cookie": "zp_language=not-a-locale", "Accept-Language": "uk"}, "uk"),
+        ({"Cookie": "zp_language=pl", "Accept-Language": "de"}, "pl"),
+    ]
+    with _running_server(tmp_path) as server:
+        for headers, expected in cases:
+            status, body, _ = _http_request(server, "GET", "/", headers=headers)
+            assert status == 200
+            assert f'<html lang="{expected}">'.encode() in body
+
+
+def test_language_catalog_route_is_allowlisted(tmp_path):
+    with _running_server(tmp_path) as server:
+        status, body, headers = _http_request(server, "GET", "/i18n/pl.json")
+        assert status == 200
+        assert headers["Content-Type"] == "application/json; charset=utf-8"
+        assert json.loads(body)["page.title"] == "Przygotuj do drukowania"
+        assert _http_request(server, "GET", "/i18n/../app.py")[0] == 404
+        assert _http_request(server, "GET", "/i18n/xx.json")[0] == 404
+
+
+def test_language_setting_requires_session_origin_and_supported_code(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        status, body, response_headers = _http_request(
+            server,
+            "POST",
+            "/settings/language",
+            b'{"language":"fr"}',
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        assert json.loads(body)["language"] == "fr"
+        assert "zp_language=fr" in response_headers["Set-Cookie"]
+
+        status, body, _ = _http_request(
+            server,
+            "POST",
+            "/settings/language",
+            b'{"language":"xx"}',
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 400
+        assert json.loads(body)["error"]
+
+        status, body, response_headers = _http_request(
+            server,
+            "POST",
+            "/settings/language",
+            b'{"language":null}',
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        assert json.loads(body)["language"] == "en"
+        assert "Max-Age=0" in response_headers["Set-Cookie"]
+
+        status, _, _ = _http_request(
+            server,
+            "POST",
+            "/settings/language",
+            b'{"language":"de"}',
+            {**headers, "Origin": "http://attacker.example", "Content-Type": "application/json"},
+        )
+        assert status == 403
+
+
+def test_profile_validation_error_has_localized_stable_code(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = {**_session_headers(server), "Accept-Language": "fr"}
+        status, body, _ = _http_request(
+            server,
+            "POST",
+            "/settings/printer",
+            json.dumps({"name": "Fixture", "host": "127.0.0.1", "port": 9100, "dpi": 999}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        payload = json.loads(body)
+        assert status == 400
+        assert payload["error_code"] == "error.printer_dpi_invalid"
+        assert payload["error_params"] == {}
+        assert payload["error"] == "Choisissez une résolution d’impression de 203 ou 300 dpi."
+
+
+def test_pdf_validation_error_preserves_localized_numeric_parameter(tmp_path, monkeypatch):
+    def reject_page_count(*_args):
+        raise LocalizedValueError("error.pdf_pages_range", {"max": 25})
+
+    monkeypatch.setattr(app_module, "convert_pdf", reject_page_count)
+    with _running_server(tmp_path) as server:
+        headers = {**_session_headers(server), "Accept-Language": "de"}
+        printer = _save_printer(server, headers, "Fixture", 9100)
+        status, body, _ = _http_request(
+            server,
+            "POST",
+            "/jobs",
+            b"%PDF-1.4\nsynthetic fixture",
+            {
+                **headers,
+                "Content-Type": "application/octet-stream",
+                "X-Filename": "fixture.pdf",
+                "X-Printer-Revision": printer["revision"],
+            },
+        )
+        payload = json.loads(body)
+        assert status == 400
+        assert payload["error_code"] == "error.pdf_pages_range"
+        assert payload["error_params"] == {"max": 25}
+        assert payload["error"] == "Die PDF-Datei muss zwischen 1 und 25 Seiten enthalten."
+
+
+def test_printer_transfer_state_error_is_localized_and_stable(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module.JobStore, "print_job", lambda *_args: "connection_failed")
+    with _running_server(tmp_path) as server:
+        headers = {**_session_headers(server), "Accept-Language": "es"}
+        printer = _save_printer(server, headers, "Fixture", 9100)
+        status, job = _upload(server, headers, printer["revision"])
+        assert status == 201
+        status, body, _ = _http_request(
+            server,
+            "POST",
+            f"/jobs/{job['id']}/print",
+            b"{}",
+            {**headers, "Content-Type": "application/json"},
+        )
+        payload = json.loads(body)
+        assert status == 503
+        assert payload["state"] == "connection_failed"
+        assert payload["error_code"] == "error.connection_failed"
+        assert payload["error_params"] == {}
+        assert payload["error"] == (
+            "No se pudo conectar. Compruebe la dirección y la disponibilidad de la impresora. "
+            "Puede volver a intentarlo."
+        )

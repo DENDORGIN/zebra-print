@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
+from zebra_print.i18n import LocalizedValueError
 from zebra_print.profiles import PrinterProfile
 
 MAX_PAGES = 25
@@ -31,16 +32,16 @@ def pdf_page_count(pdf_path: Path, pdfinfo: str) -> int:
             timeout=PDFINFO_TIMEOUT,
         )
     except subprocess.TimeoutExpired as exc:
-        raise ValueError("Перевірка PDF перевищила ліміт часу.") from exc
+        raise LocalizedValueError("error.pdf_info_timeout") from exc
     if completed.returncode != 0:
-        raise ValueError("Не вдалося прочитати PDF. Перевірте файл і пароль.")
+        raise LocalizedValueError("error.pdf_unreadable")
     pages = re.search(r"^Pages:\s+(\d+)\s*$", completed.stdout, re.MULTILINE)
     encrypted = re.search(r"^Encrypted:\s+yes", completed.stdout, re.MULTILINE)
     if not pages or encrypted:
-        raise ValueError("PDF пошкоджений, захищений паролем або має невідомий формат.")
+        raise LocalizedValueError("error.pdf_invalid")
     count = int(pages.group(1))
     if not 1 <= count <= MAX_PAGES:
-        raise ValueError(f"PDF має містити від 1 до {MAX_PAGES} сторінок.")
+        raise LocalizedValueError("error.pdf_pages_range", {"max": MAX_PAGES})
     return count
 
 
@@ -67,20 +68,20 @@ def _render_page(
             timeout=max(0.1, min(RENDER_TIMEOUT, timeout)),
         )
     except subprocess.TimeoutExpired as exc:
-        raise ValueError("Растеризація PDF перевищила ліміт часу.") from exc
+        raise LocalizedValueError("error.pdf_render_timeout") from exc
     if completed.returncode != 0:
-        raise ValueError("Не вдалося підготувати сторінку PDF до друку.")
+        raise LocalizedValueError("error.pdf_render_failed")
     result = prefix.with_suffix(".png")
     if not result.is_file() or result.stat().st_size > 32 * 1024 * 1024:
         result.unlink(missing_ok=True)
-        raise ValueError("Сторінка PDF перевищує дозволений розмір.")
+        raise LocalizedValueError("error.page_too_large")
     return result
 
 
 def fit_page(source: Path, profile: PrinterProfile) -> Image.Image:
     with Image.open(source) as opened:
         if opened.width * opened.height > MAX_RENDER_PIXELS:
-            raise ValueError("Сторінка PDF перевищує ліміт розміру растра.")
+            raise LocalizedValueError("error.raster_too_large")
         page = ImageOps.exif_transpose(opened).convert("L")
     if page.width > page.height:
         page = page.rotate(90, expand=True)
@@ -137,7 +138,7 @@ def convert_pdf(
     deadline = time.monotonic() + CONVERSION_TIMEOUT
     count = pdf_page_count(pdf_path, pdfinfo)
     if time.monotonic() >= deadline:
-        raise ValueError("Підготовка PDF перевищила ліміт часу.")
+        raise LocalizedValueError("error.pdf_conversion_timeout")
     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         with tempfile.TemporaryDirectory(prefix="render-", dir=destination) as temporary:
@@ -155,7 +156,7 @@ def convert_pdf(
                 try:
                     image = label_bitmap(fit_page(rendered, profile))
                     if time.monotonic() >= deadline:
-                        raise ValueError("Підготовка PDF перевищила ліміт часу.")
+                        raise LocalizedValueError("error.pdf_conversion_timeout")
                     image.save(destination / f"page-{page_number:03}.png", format="PNG")
                     (destination / f"page-{page_number:03}.zpl").write_bytes(image_to_zpl(image))
                 finally:

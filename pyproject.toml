@@ -23,7 +23,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-zebra_print = ["templates/*.html", "static/*.css", "static/*.js"]
+zebra_print = ["templates/*.html", "static/*.css", "static/*.js", "static/i18n/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

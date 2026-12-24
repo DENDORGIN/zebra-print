@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from zebra_print.i18n import LocalizedValueError
+
 
 @dataclass(frozen=True)
 class PrinterProfile:
@@ -26,9 +28,9 @@ class PrinterProfile:
 def validate_host(value: str) -> str:
     host = value.strip()
     if not host or len(host) > 253 or any(char.isspace() for char in host):
-        raise ValueError("Вкажіть коректну адресу принтера.")
+        raise LocalizedValueError("error.printer_address_invalid")
     if any(char in host for char in "/\\@?#%"):
-        raise ValueError("Вкажіть лише IP-адресу або ім’я принтера.")
+        raise LocalizedValueError("error.printer_host_only")
     try:
         return str(ipaddress.ip_address(host))
     except ValueError:
@@ -36,25 +38,25 @@ def validate_host(value: str) -> str:
             try:
                 return f"[{ipaddress.IPv6Address(host[1:-1])}]"
             except ipaddress.AddressValueError as exc:
-                raise ValueError("Некоректна IPv6-адреса.") from exc
+                raise LocalizedValueError("error.printer_ipv6_invalid") from exc
         hostname = host[:-1] if host.endswith(".") else host
         if not hostname or any(
             not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
             for label in hostname.split(".")
         ):
-            raise ValueError("Вкажіть коректну адресу принтера.")
+            raise LocalizedValueError("error.printer_address_invalid")
         return hostname
 
 
 def profile_from_data(data: dict[str, object]) -> PrinterProfile:
     dpi = data.get("dpi")
     if dpi not in (203, 300):
-        raise ValueError("Оберіть щільність друку 203 або 300 dpi.")
+        raise LocalizedValueError("error.printer_dpi_invalid")
     host = validate_host(str(data.get("host", "")))
     name = str(data.get("name", "")).strip()[:80] or "Zebra"
     port = data.get("port", 9100)
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-        raise ValueError("Порт має бути числом від 1 до 65535.")
+        raise LocalizedValueError("error.printer_port_invalid")
     dots_per_mm = 8 if dpi == 203 else 12
     return PrinterProfile(
         identifier="default",

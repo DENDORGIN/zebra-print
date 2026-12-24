@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from zebra_print.i18n import LocalizedOverflowError
 from zebra_print.profiles import PrinterProfile
 from zebra_print.transport import ConnectionFailed, SendOutcomeUnknown, send_payload
 
@@ -172,14 +173,16 @@ class JobStore:
         profile_revision: str = "",
     ) -> PrintJob:
         if len(contents) > MAX_UPLOAD_BYTES:
-            raise OverflowError("Файл перевищує дозволений розмір 20 МіБ.")
+            raise LocalizedOverflowError(
+                "error.upload_too_large", {"max": MAX_UPLOAD_BYTES // (1024 * 1024)}
+            )
         needed = len(JOB_MARKER_CONTENT) + len(contents) + (PDF_WORKSPACE_BYTES if file_type == "pdf" else 0)
         with self.convert_lock:
             with self.lock:
                 self._expire_locked()
                 used = sum(self._size(directory) for directory in self._job_directories())
                 if used + needed > MAX_STORAGE_BYTES:
-                    raise OverflowError("Тимчасове сховище заповнене. Приберіть старі завдання або зачекайте.")
+                    raise LocalizedOverflowError("error.job_storage_full")
             identifier = secrets.token_urlsafe(24)
             directory = self.root / identifier
             directory.mkdir(mode=0o700)
@@ -210,7 +213,7 @@ class JobStore:
                     combined.write_bytes(contents)
                     page_count = 1
                 if self._size(directory) > needed:
-                    raise OverflowError("Підготовлене завдання перевищує ліміт тимчасового сховища.")
+                    raise LocalizedOverflowError("error.prepared_job_too_large")
                 job = PrintJob(identifier, owner, directory, profile, filename, file_type, page_count, profile_revision)
                 with self.lock:
                     self.jobs[identifier] = job

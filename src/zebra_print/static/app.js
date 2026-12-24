@@ -1,4 +1,19 @@
-(() => {
+ (async () => {
+  const loadCatalog = async (language) => {
+    try {
+      const response = await fetch("/i18n/" + language + ".json", {cache: "no-store"});
+      if (!response.ok) return {};
+      const value = await response.json();
+      return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+    } catch (_) {
+      return {};
+    }
+  };
+  const english = await loadCatalog("en");
+  let messages = {...english, ...await loadCatalog(document.documentElement.lang)};
+  const formatMessage = (message, params = {}) => message.replace(/\{([A-Za-z0-9_]+)\}/g,
+    (placeholder, name) => Object.hasOwn(params, name) ? String(params[name]) : placeholder);
+  const t = (key, params = {}) => formatMessage(messages[key] || english[key] || key, params);
   const csrf = document.querySelector('meta[name="csrf-token"]').content;
   let profileRevision = document.querySelector('meta[name="printer-revision"]').content;
   const fileInput = document.querySelector("#label-file");
@@ -20,6 +35,7 @@
   const settings = document.querySelector("#printer-settings");
   const settingsToggle = document.querySelector("#settings-toggle");
   const saveButton = settings.querySelector('button[type="submit"]');
+  const languageSelect = document.querySelector("#language-select");
   let selectedFile = null;
   let activeJob = null;
   let selectionVersion = 0;
@@ -29,22 +45,32 @@
   let saving = false;
   let uncertain = false;
   let confirmationResolve = null;
+  let confirmationState = null;
+  let statusState = {key: "", kind: "", params: {}};
+  let buttonState = {key: "file.prepare", params: {}};
 
+  const formatNumber = (value, options = {}) => new Intl.NumberFormat(document.documentElement.lang, options).format(value);
   const sizeText = (size) => size < 1024 * 1024
-    ? String(Math.max(1, Math.round(size / 1024))) + " КіБ"
-    : (size / (1024 * 1024)).toFixed(1) + " МіБ";
-  const showStatus = (message, kind = "") => {
-    status.textContent = message;
+    ? formatNumber(Math.max(1, Math.round(size / 1024))) + " " + t("size.kib")
+    : formatNumber(size / (1024 * 1024), {minimumFractionDigits: 1, maximumFractionDigits: 1}) + " " + t("size.mib");
+  const showStatus = (key, kind = "", params = {}) => {
+    statusState = {key, kind, params};
+    status.textContent = key ? t(key, params) : "";
     status.className = "status " + kind;
   };
-  const confirmAction = ({title, description, fileName, cancelLabel, acceptLabel}) => {
+  const renderConfirmation = () => {
+    if (!confirmationState) return;
+    confirmationTitle.textContent = t(confirmationState.titleKey);
+    confirmationDescription.textContent = t(confirmationState.descriptionKey);
+    confirmationFile.textContent = confirmationState.fileName || "";
+    confirmationFile.hidden = !confirmationState.fileName;
+    confirmationCancel.textContent = t(confirmationState.cancelKey);
+    confirmationAccept.textContent = t(confirmationState.acceptKey);
+  };
+  const confirmAction = ({titleKey, descriptionKey, fileName, cancelKey, acceptKey}) => {
     if (confirmationResolve) return Promise.resolve(false);
-    confirmationTitle.textContent = title;
-    confirmationDescription.textContent = description;
-    confirmationFile.textContent = fileName || "";
-    confirmationFile.hidden = !fileName;
-    confirmationCancel.textContent = cancelLabel;
-    confirmationAccept.textContent = acceptLabel;
+    confirmationState = {titleKey, descriptionKey, fileName, cancelKey, acceptKey};
+    renderConfirmation();
     confirmationDialog.returnValue = "";
     const result = new Promise((resolve) => {
       confirmationResolve = resolve;
@@ -53,7 +79,28 @@
     confirmationCancel.focus();
     return result;
   };
-  const buttonText = (text) => { printButton.firstElementChild.textContent = text; };
+  const buttonText = (key, params = {}) => {
+    buttonState = {key, params};
+    printButton.firstElementChild.textContent = t(key, params);
+  };
+  const applyTranslations = () => {
+    for (const element of document.querySelectorAll("[data-i18n]")) {
+      element.textContent = t(element.getAttribute("data-i18n"));
+    }
+    for (const element of document.querySelectorAll("[data-i18n-aria-label]")) {
+      element.setAttribute("aria-label", t(element.getAttribute("data-i18n-aria-label")));
+    }
+    for (const element of document.querySelectorAll("[data-i18n-placeholder]")) {
+      element.setAttribute("placeholder", t(element.getAttribute("data-i18n-placeholder")));
+    }
+    const configured = document.querySelector("#connection-dot").getAttribute("data-configured") === "true";
+    document.querySelector("#connection-dot").setAttribute(
+      "aria-label", t(configured ? "printer.configured" : "printer.unconfigured"),
+    );
+  };
+  const showError = (error) => showStatus(
+    error.errorCode || "error.request_not_completed", "error", error.errorParams || {},
+  );
   const refreshControls = () => {
     printButton.disabled = !selectedFile || confirming || preparing || sending || saving || uncertain;
     fileInput.disabled = sending;
@@ -71,11 +118,18 @@
     return readResponse(response);
   };
   const readResponse = async (response) => {
-    const payload = await response.json();
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (_) {
+      payload = {};
+    }
     if (!response.ok) {
-      const error = new Error(payload.error || "Запит не виконано.");
+      const error = new Error(payload.error || t("error.request_not_completed"));
       error.state = payload.state;
       error.printer = payload.printer;
+      error.errorCode = payload.error_code;
+      error.errorParams = payload.error_params || {};
       throw error;
     }
     return payload;
@@ -91,7 +145,7 @@
     activeJob = null;
     previewPages.replaceChildren();
     previewSection.hidden = true;
-    buttonText("Підготувати етикетку");
+    buttonText("file.prepare");
   };
   const setFile = (file) => {
     clearJob();
@@ -105,12 +159,10 @@
       document.querySelector("#file-name").textContent = file.name;
       document.querySelector("#file-size").textContent = sizeText(file.size);
       document.querySelector("#file-type").textContent = extension.toUpperCase();
-      showStatus(extension === "zpl" ? "Готовий ZPL-файл буде переданий як є." : "");
+      showStatus(extension === "zpl" ? "status.zpl_ready" : "");
     } else if (file) {
       fileInput.value = "";
-      showStatus(isLabel
-        ? "Файл перевищує дозволений розмір 20 МіБ."
-        : "Оберіть файл із розширенням PDF або ZPL.", "error");
+      showStatus(isLabel ? "status.file_too_large" : "status.invalid_file", "error");
     } else {
       showStatus("");
     }
@@ -120,8 +172,10 @@
     profileRevision = printer.revision;
     document.querySelector("#printer-label").textContent = printer.name;
     document.querySelector("#printer-address").textContent = printer.host;
-    document.querySelector("#connection-dot").classList.remove("offline");
-    document.querySelector("#connection-dot").setAttribute("aria-label", "Налаштований профіль");
+    const connectionDot = document.querySelector("#connection-dot");
+    connectionDot.classList.remove("offline");
+    connectionDot.setAttribute("data-configured", "true");
+    connectionDot.setAttribute("aria-label", t("printer.configured"));
     for (const field of ["name", "host", "port", "dpi"]) {
       settings.elements.namedItem(field).value = String(printer[field]);
     }
@@ -129,7 +183,7 @@
   const showProfileChange = (error) => {
     clearJob();
     if (error.printer) applyPrinter(error.printer);
-    showStatus(error.message, "error");
+    showError(error);
   };
 
   confirmationCancel.addEventListener("click", () => confirmationDialog.close("cancel"));
@@ -200,37 +254,41 @@
       if (changed) clearJob();
       applyPrinter(saved.printer);
       showStatus(changed && selectedFile
-        ? "Профіль збережено. Підготуйте файл для цього принтера."
-        : "Профіль збережено. Роздільність: " + saved.printer.dpi + " dpi.", "success");
+        ? "status.profile_saved_prepare"
+        : "status.profile_saved", "success", {dpi: formatNumber(saved.printer.dpi)});
     } catch (error) {
-      showStatus(error.message, "error");
+      showError(error);
     } finally {
       saving = false;
       refreshControls();
     }
   });
 
-  const showPrepared = (job) => {
+  const showPrepared = (job, updateStatus = true) => {
     activeJob = job;
     const {printer} = job;
-    jobPrinter.textContent = "Принтер: " + printer.name + " · " + printer.host + " · TCP " + printer.port;
+    jobPrinter.textContent = t("preview.printer", {
+      name: printer.name, host: printer.host, port: printer.port,
+    });
     if (job.type === "pdf") {
       previewPages.replaceChildren(...Array.from({ length: job.pages }, (_, index) => {
         const image = document.createElement("img");
         image.src = jobPath(job) + "/preview/" + (index + 1);
-        image.alt = "Попередній перегляд етикетки " + (index + 1);
+        image.alt = t("preview.image_alt", {number: formatNumber(index + 1)});
         return image;
       }));
-      pageCount.textContent = job.pages + " · " + job.width_dots + " × " + job.height_dots
-        + " точок · " + job.dpi + " dpi";
+      pageCount.textContent = t("preview.dimensions", {
+        pages: formatNumber(job.pages),
+        width: formatNumber(job.width_dots),
+        height: formatNumber(job.height_dots),
+        dpi: formatNumber(job.dpi),
+      });
     } else {
-      pageCount.textContent = "Готовий ZPL-файл";
+      pageCount.textContent = t("preview.ready_zpl");
     }
     previewSection.hidden = false;
-    buttonText(job.pages > 1 ? "Друкувати (" + job.pages + ")" : "Друкувати етикетку");
-    showStatus(job.type === "zpl"
-      ? "Підтвердьте передачу довіреного ZPL на показаний принтер."
-      : "Перевірте етикетки та принтер і підтвердьте передачу.");
+    buttonText(job.pages > 1 ? "button.print_pages" : "button.print", {count: formatNumber(job.pages)});
+    if (updateStatus) showStatus(job.type === "zpl" ? "status.confirm_zpl" : "status.confirm_pdf");
   };
   const prepare = async () => {
     const file = selectedFile;
@@ -243,11 +301,11 @@
       let accepted;
       try {
         accepted = await confirmAction({
-          title: "Підтвердьте підготовку ZPL",
-          description: "Готовий ZPL може містити команди, які змінюють стан принтера. Продовжуйте лише з довіреним файлом.",
+          titleKey: "modal.zpl_title",
+          descriptionKey: "modal.zpl_description",
           fileName: file.name,
-          cancelLabel: "Скасувати",
-          acceptLabel: "Підготувати",
+          cancelKey: "modal.cancel",
+          acceptKey: "modal.prepare",
         });
       } finally {
         confirming = false;
@@ -257,8 +315,8 @@
     }
     preparing = true;
     refreshControls();
-    buttonText("Готуємо файл…");
-    showStatus("Файл готується.");
+    buttonText("button.preparing");
+    showStatus("status.preparing");
     try {
       const response = await fetch("/jobs", {
         method: "POST",
@@ -282,8 +340,8 @@
       if (error.state === "profile_changed") {
         showProfileChange(error);
       } else {
-        buttonText("Підготувати етикетку");
-        showStatus(error.message, "error");
+        buttonText("file.prepare");
+        showError(error);
       }
     } finally {
       preparing = false;
@@ -293,36 +351,34 @@
   const print = async () => {
     sending = true;
     refreshControls();
-    buttonText("Передаємо…");
-    showStatus("З’єднуємось із принтером. Не повторюйте завдання.");
+    buttonText("button.transferring");
+    showStatus("status.connecting");
     try {
       const result = await postJson(jobPath(activeJob) + "/print", {});
       if (result.state === "sent") {
         activeJob = null;
         fileInput.value = "";
         setFile(null);
-        buttonText("Готово");
-        showStatus("Передачу завершено. Перевірте етикетку на принтері.", "success");
+        buttonText("button.done");
+        showStatus("status.sent", "success");
       } else {
         uncertain = true;
-        buttonText("Передається…");
-        showStatus("Завдання вже передається. Перевірте принтер.");
+        buttonText("button.sending");
+        showStatus("status.sending");
       }
     } catch (error) {
       if (error.state === "profile_changed") {
         showProfileChange(error);
       } else if (error.state === "connection_failed" || error.state === "printer_busy") {
-        showStatus(error.state === "printer_busy"
-          ? "Інше завдання передається на принтер. Спробуйте ще раз за мить."
-          : "З’єднання не встановлено. Перевірте адресу й доступність принтера. Завдання можна повторити.", "error");
-        buttonText("Повторити передачу");
+        showError(error);
+        buttonText("button.retry");
       } else if (error.state === "preparation_failed" || error.state === "expired") {
         clearJob();
-        showStatus("Підготовлене завдання недоступне. Підготуйте файл повторно.", "error");
+        showStatus("status.job_unavailable", "error");
       } else {
         uncertain = true;
-        showStatus("Результат передачі невідомий. Перевірте принтер перед повторним друком.", "error");
-        buttonText("Перевірте принтер");
+        showStatus("status.unknown", "error");
+        buttonText("button.check_printer");
       }
     } finally {
       sending = false;
@@ -335,4 +391,30 @@
     if (activeJob) await print();
     else await prepare();
   });
+
+  languageSelect.addEventListener("change", async () => {
+    const previous = languageSelect.value;
+    languageSelect.disabled = true;
+    try {
+      const selected = previous === "browser" ? null : previous;
+      const preference = await postJson("/settings/language", {language: selected});
+      messages = {...english, ...await loadCatalog(preference.language)};
+      document.documentElement.lang = preference.language;
+      languageSelect.value = preference.manual ? preference.language : "browser";
+      applyTranslations();
+      if (selectedFile) document.querySelector("#file-size").textContent = sizeText(selectedFile.size);
+      if (activeJob) showPrepared(activeJob, false);
+      renderConfirmation();
+      buttonText(buttonState.key, buttonState.params);
+      showStatus(statusState.key, statusState.kind, statusState.params);
+    } catch (error) {
+      languageSelect.value = previous;
+      showError(error);
+    } finally {
+      languageSelect.disabled = false;
+    }
+  });
+
+  applyTranslations();
+  buttonText(buttonState.key, buttonState.params);
 })();

@@ -8,7 +8,7 @@ const app = fs.readFileSync(path.join(__dirname, "../src/zebra_print/static/app.
 const template = fs.readFileSync(path.join(__dirname, "../src/zebra_print/templates/index.html"), "utf8");
 const stylesheet = fs.readFileSync(path.join(__dirname, "../src/zebra_print/static/app.css"), "utf8");
 
-function fixture() {
+async function fixture() {
   const elements = new Map();
   const requests = [];
   const printer = { name: "Synthetic receiver", host: "127.0.0.1", port: 19010, dpi: 203, revision: "a" };
@@ -37,11 +37,18 @@ function fixture() {
     if (selector === "#printer-settings") {
       item.elements = {namedItem: (name) => element("#printer-" + name)};
     }
+    if (selector === "#language-select") item.value = "browser";
+    if (selector === "#connection-dot") item.attributes["data-configured"] = "false";
     elements.set(selector, item);
     return item;
   }
 
-  const document = {querySelector: element, createElement: () => ({})};
+  const document = {
+    querySelector: element,
+    querySelectorAll: () => [],
+    createElement: () => ({}),
+    documentElement: {lang: "uk"},
+  };
   Object.defineProperty(document, "activeElement", {get: () => activeElement});
   vm.runInNewContext(app, {
     document,
@@ -49,14 +56,20 @@ function fixture() {
     FormData: function() {
       return {get: (name) => ({name: "Synthetic receiver", host: "127.0.0.1", port: "19010", dpi: "203"})[name]};
     },
-    fetch(url, {body, headers}) {
+    fetch(url, options = {}) {
+      if (url.startsWith("/i18n/")) {
+        const language = path.basename(url, ".json");
+        const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, "../src/zebra_print/static/i18n", language + ".json"), "utf8"));
+        return Promise.resolve({ok: true, json: async () => catalog});
+      }
       return new Promise((resolve) => {
-        requests.push({url, body, headers, respond(data) {
+        requests.push({url, body: options.body, headers: options.headers || {}, respond(data) {
           resolve({ok: true, json: async () => data});
         }});
       });
     },
   });
+  await new Promise((resolve) => setImmediate(resolve));
   const button = element("#print-button");
   const input = element("#label-file");
   const choose = (name, contents) => {
@@ -82,7 +95,7 @@ test("confirmation dialog has an accessible name, description, and responsive st
 });
 
 test("canceling ZPL confirmation makes no request and restores focus", async () => {
-  const ui = fixture();
+  const ui = await fixture();
   ui.choose("label<unsafe>.zpl", "^XA^XZ");
   const preparing = ui.button.events.click();
 
@@ -99,7 +112,7 @@ test("canceling ZPL confirmation makes no request and restores focus", async () 
 });
 
 test("Escape cancels the confirmation", async () => {
-  const ui = fixture();
+  const ui = await fixture();
   ui.choose("label.zpl", "^XA^XZ");
   const preparing = ui.button.events.click();
   ui.dialog.cancel();
@@ -110,7 +123,7 @@ test("Escape cancels the confirmation", async () => {
 });
 
 test("Tab and Shift+Tab wrap focus within the confirmation dialog", async () => {
-  const ui = fixture();
+  const ui = await fixture();
   ui.choose("label.zpl", "^XA^XZ");
   const preparing = ui.button.events.click();
   let prevented = false;
@@ -128,7 +141,7 @@ test("Tab and Shift+Tab wrap focus within the confirmation dialog", async () => 
 });
 
 test("repeated clicks while confirmation is open create one preparation request", async () => {
-  const ui = fixture();
+  const ui = await fixture();
   ui.choose("label.zpl", "^XA^XZ");
   const preparing = ui.button.events.click();
   await ui.button.events.click();
@@ -144,7 +157,7 @@ test("repeated clicks while confirmation is open create one preparation request"
 });
 
 test("PDF preparation skips confirmation", async () => {
-  const ui = fixture();
+  const ui = await fixture();
   ui.choose("label.pdf", "synthetic PDF");
   const preparing = ui.button.events.click();
 
@@ -156,7 +169,7 @@ test("PDF preparation skips confirmation", async () => {
 });
 
 test("changing the file while confirmation is pending prevents a stale request", async () => {
-  const ui = fixture();
+  const ui = await fixture();
   ui.choose("original.zpl", "^XA^XZ");
   const preparing = ui.button.events.click();
   ui.choose("replacement.zpl", "^XA^FDreplacement^FS^XZ");
@@ -168,7 +181,7 @@ test("changing the file while confirmation is pending prevents a stale request",
 });
 
 test("changing the printer revision while confirmation is pending prevents a stale request", async () => {
-  const ui = fixture();
+  const ui = await fixture();
   ui.choose("label.zpl", "^XA^XZ");
   const preparing = ui.button.events.click();
   const saving = ui.element("#printer-settings").events.submit({preventDefault() {}});
@@ -181,7 +194,7 @@ test("changing the printer revision while confirmation is pending prevents a sta
 });
 
 test("removing a file while preparation is pending discards the late job", async () => {
-  const { element, button, choose, remove, prepared, requests, acceptConfirmation } = fixture();
+  const { element, button, choose, remove, prepared, requests, acceptConfirmation } = await fixture();
   choose("old.zpl", "^XA^XZ");
   const preparing = button.events.click();
   acceptConfirmation.events.click();
@@ -199,7 +212,7 @@ test("removing a file while preparation is pending discards the late job", async
 });
 
 test("replacing a file during preparation submits only the replacement for printing", async () => {
-  const { element, button, choose, prepared, requests, acceptConfirmation } = fixture();
+  const { element, button, choose, prepared, requests, acceptConfirmation } = await fixture();
   choose("old.zpl", "^XA^FDold^FS^XZ");
   const oldPreparation = button.events.click();
   acceptConfirmation.events.click();
@@ -229,4 +242,57 @@ test("replacing a file during preparation submits only the replacement for print
   await sending;
   assert.equal(element("#label-file").disabled, false);
   assert.equal(element("#preview-section").hidden, true);
+});
+
+test("switching locales preserves the prepared job, form values, and printer revision", async () => {
+  const ui = await fixture();
+  ui.element("#printer-name").value = "Saved fixture";
+  ui.element("#printer-host").value = "127.0.0.1";
+  ui.choose("label.pdf", "synthetic PDF");
+  const preparing = ui.button.events.click();
+  ui.requests[0].respond({
+    ...ui.prepared("prepared-id"),
+    type: "pdf",
+    pages: 2,
+    width_dots: 812,
+    height_dots: 1218,
+  });
+  await preparing;
+  assert.equal(ui.element("#preview-section").hidden, false);
+
+  const language = ui.element("#language-select");
+  language.value = "fr";
+  const frenchSwitch = language.events.change();
+  assert.equal(ui.requests[1].url, "/settings/language");
+  assert.deepEqual(JSON.parse(ui.requests[1].body), {language: "fr"});
+  ui.requests[1].respond({language: "fr", manual: true});
+  await frenchSwitch;
+
+  assert.equal(ui.document.documentElement.lang, "fr");
+  assert.equal(ui.element("#file-name").textContent, "label.pdf");
+  assert.equal(ui.element("#preview-section").hidden, false);
+  assert.match(ui.element("#status").textContent, /Vérifiez les étiquettes/);
+  assert.equal(ui.element("#printer-name").value, "Saved fixture");
+  assert.equal(ui.element("#printer-host").value, "127.0.0.1");
+  assert.match(ui.element("#job-printer").textContent, /Synthetic receiver.*19010/);
+  assert.equal(ui.element("#connection-dot").getAttribute("aria-label"), "Profil non configuré");
+  assert.equal(ui.requests.length, 2);
+
+  language.value = "browser";
+  const browserSwitch = language.events.change();
+  assert.deepEqual(JSON.parse(ui.requests[2].body), {language: null});
+  ui.requests[2].respond({language: "de", manual: false});
+  await browserSwitch;
+  assert.equal(ui.document.documentElement.lang, "de");
+  assert.equal(language.value, "browser");
+  assert.equal(ui.element("#preview-section").hidden, false);
+  assert.match(ui.element("#status").textContent, /Prüfen Sie Etiketten/);
+  assert.equal(ui.requests.length, 3);
+
+  const sending = ui.button.events.click();
+  assert.equal(ui.requests[3].url, "/jobs/prepared-id/print");
+  assert.equal(ui.requests[3].headers["X-CSRF-Token"], "test-csrf");
+  ui.requests[3].respond({state: "sent"});
+  await sending;
+  assert.match(ui.element("#status").textContent, /Übertragung abgeschlossen/);
 });

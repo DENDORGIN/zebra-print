@@ -6,6 +6,7 @@ import json
 import html
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -15,6 +16,15 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from zebra_print.jobs import MAX_UPLOAD_BYTES, JobStore, PrintJob
+from zebra_print.i18n import (
+    SUPPORTED_LANGUAGES,
+    LocalizedOverflowError,
+    LocalizedValueError,
+    catalog,
+    manual_language,
+    negotiate_language,
+    translate,
+)
 from zebra_print.pdf import convert_pdf
 from zebra_print.profiles import PrinterProfile, config_path, load_profile, profile_from_data, save_profile
 
@@ -117,6 +127,30 @@ class PrintHandler(BaseHTTPRequestHandler):
     def _json(self, status: int, data: dict[str, object], extra: dict[str, str] | None = None) -> None:
         self._send(status, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8", extra)
 
+    def _language(self) -> str:
+        return negotiate_language(self.headers.get("Accept-Language", ""), self.headers.get("Cookie", ""))
+
+    def _error(
+        self,
+        status: int,
+        key: str,
+        *,
+        params: dict[str, object] | None = None,
+        state: str | None = None,
+        fields: dict[str, object] | None = None,
+    ) -> None:
+        safe_params = dict(params or {})
+        payload: dict[str, object] = {
+            "error": translate(self._language(), key, safe_params),
+            "error_code": key,
+            "error_params": safe_params,
+        }
+        if state is not None:
+            payload["state"] = state
+        if fields:
+            payload.update(fields)
+        self._json(status, payload)
+
     def _json_body(self) -> dict[str, object] | None:
         content_type = self.headers.get("Content-Type", "")
         if not content_type.startswith("application/json"):
@@ -198,15 +232,16 @@ class PrintHandler(BaseHTTPRequestHandler):
 
     def _profile_changed(self) -> None:
         profile, revision = self.server.profile_snapshot()
-        self._json(409, {
-            "state": "profile_changed",
-            "error": "Профіль принтера змінився. Підготуйте файл повторно.",
-            "printer": _printer_payload(profile, revision) if profile else None,
-        })
+        self._error(
+            409,
+            "error.profile_changed",
+            state="profile_changed",
+            fields={"printer": _printer_payload(profile, revision) if profile else None},
+        )
 
     def do_GET(self) -> None:
         if not self._host_allowed():
-            self._json(HTTPStatus.BAD_REQUEST, {"error": "Недозволене ім’я сервера."})
+            self._error(HTTPStatus.BAD_REQUEST, "error.host_not_allowed")
             return
         path = urlsplit(self.path).path
         if path == "/static/app.css":
@@ -215,23 +250,56 @@ class PrintHandler(BaseHTTPRequestHandler):
         if path == "/static/app.js":
             self._send(200, _read_static("app.js"), "text/javascript; charset=utf-8")
             return
+        if path.startswith("/i18n/"):
+            filename = path.removeprefix("/i18n/")
+            language = filename.removesuffix(".json") if filename.endswith(".json") else ""
+            if language not in SUPPORTED_LANGUAGES or filename != f"{language}.json":
+                self._error(HTTPStatus.NOT_FOUND, "error.page_not_found")
+                return
+            body = json.dumps(catalog(language), ensure_ascii=False).encode("utf-8")
+            self._send(200, body, "application/json; charset=utf-8")
+            return
         if path == "/":
+            language = self._language()
+            messages = catalog(language)
             _, csrf, cookie = self._session(create=True)
             profile, revision = self.server.profile_snapshot()
             template = (Path(__file__).parent / "templates" / "index.html").read_text(encoding="utf-8")
             page = template.replace("__CSRF_TOKEN__", csrf or "")
+            page = page.replace("__LANG__", language)
             page = page.replace("__PRINTER_REVISION__", revision)
-            page = page.replace("__PRINTER_LABEL__", html.escape(profile.name if profile else "Принтер не налаштовано"))
-            page = page.replace("__PRINTER_NAME__", html.escape(profile.name if profile else ""))
-            page = page.replace("__PRINTER_ADDRESS__", html.escape(profile.host if profile else "Додайте IP-адресу в налаштуваннях"))
-            page = page.replace("__PRINTER_HOST__", html.escape(profile.host if profile else ""))
+            page = page.replace(
+                "__PRINTER_LABEL__",
+                html.escape(profile.name if profile else translate(language, "printer.not_configured"), quote=True),
+            )
+            page = page.replace("__PRINTER_NAME__", html.escape(profile.name if profile else "", quote=True))
+            page = page.replace(
+                "__PRINTER_ADDRESS__",
+                html.escape(profile.host if profile else translate(language, "printer.address_missing"), quote=True),
+            )
+            page = page.replace("__PRINTER_HOST__", html.escape(profile.host if profile else "", quote=True))
             page = page.replace("__PRINTER_PORT__", str(profile.port) if profile else "9100")
             selected_dpi = profile.dpi if profile else 203
             page = page.replace(
                 f'value="{selected_dpi}">', f'value="{selected_dpi}" selected>'
             )
             page = page.replace("__PROFILE_CLASS__", "" if profile else "offline")
-            page = page.replace("__PROFILE_LABEL__", "Налаштований профіль" if profile else "Профіль не налаштовано")
+            page = page.replace("__PROFILE_CONFIGURED__", "true" if profile else "false")
+            page = page.replace(
+                "__PROFILE_LABEL__",
+                html.escape(translate(language, "printer.configured" if profile else "printer.unconfigured"), quote=True),
+            )
+            selected_language = manual_language(self.headers.get("Cookie", "")) or "browser"
+            for option in ("browser", *SUPPORTED_LANGUAGES):
+                page = page.replace(
+                    f"__LANG_SELECTED_{option}__",
+                    "selected" if option == selected_language else "",
+                )
+            page = re.sub(
+                r"__I18N_([A-Za-z0-9_.]+)__",
+                lambda match: html.escape(messages.get(match.group(1), match.group(0)), quote=True),
+                page,
+            )
             self._send(200, page.encode(), "text/html; charset=utf-8", cookie)
             return
         pieces = path.strip("/").split("/")
@@ -246,7 +314,7 @@ class PrintHandler(BaseHTTPRequestHandler):
             if preview is not None:
                 self._send(200, preview, "image/png")
                 return
-            self._json(HTTPStatus.NOT_FOUND, {"error": "Попередній перегляд не знайдено."})
+            self._error(HTTPStatus.NOT_FOUND, "error.preview_not_found")
             return
         if len(pieces) == 2 and pieces[0] == "jobs":
             token, _, _ = self._session()
@@ -254,26 +322,49 @@ class PrintHandler(BaseHTTPRequestHandler):
             if job:
                 self._json(200, self._job_payload(job))
             else:
-                self._json(404, {"error": "Завдання не знайдено."})
+                self._error(404, "error.job_not_found")
             return
-        self._json(404, {"error": "Сторінку не знайдено."})
+        self._error(404, "error.page_not_found")
 
     def do_POST(self) -> None:
         token = self._authorize_change()
         if token is None:
-            self._json(403, {"error": "Запит не пройшов перевірку походження або сесії."})
+            self._error(403, "error.request_rejected")
             return
         path = urlsplit(self.path).path
+        if path == "/settings/language":
+            data = self._json_body()
+            language = data.get("language") if data is not None else object()
+            if language is not None and (not isinstance(language, str) or language not in SUPPORTED_LANGUAGES):
+                self._error(400, "error.invalid_language")
+                return
+            if data is None or "language" not in data:
+                self._error(400, "error.invalid_language")
+                return
+            if language is None:
+                effective = negotiate_language(self.headers.get("Accept-Language", ""))
+                cookie = "zp_language=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+                manual = False
+            else:
+                effective = language
+                cookie = f"zp_language={language}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"
+                manual = True
+            self._json(200, {"ok": True, "language": effective, "manual": manual}, {"Set-Cookie": cookie})
+            return
         if path == "/settings/printer":
             data = self._json_body()
             if not data:
-                self._json(400, {"error": "Перевірте налаштування принтера."})
+                self._error(400, "error.printer_settings_invalid")
                 return
             try:
                 profile = profile_from_data(data)
                 printer = self.server.update_profile(profile)
+            except LocalizedValueError as exc:
+                self._error(400, exc.key, params=exc.params)
+                return
             except (ValueError, OSError) as exc:
-                self._json(400, {"error": str(exc) or "Не вдалося зберегти налаштування."})
+                logger.warning("printer profile update failed type=%s", type(exc).__name__)
+                self._error(400, "error.printer_save_failed")
                 return
             self._json(200, {"ok": True, "name": profile.name, "dpi": profile.dpi, "printer": printer})
             return
@@ -283,11 +374,11 @@ class PrintHandler(BaseHTTPRequestHandler):
         pieces = path.strip("/").split("/")
         if len(pieces) == 3 and pieces[0] == "jobs" and pieces[2] in {"print", "discard"}:
             if self._json_body() is None:
-                self._json(400, {"error": "Некоректне підтвердження друку."})
+                self._error(400, "error.print_confirmation_invalid")
                 return
             job = self.server.job_store.get(pieces[1], token)
             if not job:
-                self._json(404, {"state": "expired", "error": "Завдання не знайдено."})
+                self._error(404, "error.job_expired", state="expired")
                 return
             if pieces[2] == "discard":
                 self.server.job_store.discard(job)
@@ -298,13 +389,23 @@ class PrintHandler(BaseHTTPRequestHandler):
                 self._profile_changed()
                 return
             status = {"sent": 200, "sending": 200, "preparation_failed": 422, "expired": 404}.get(state, 503)
-            self._json(status, {"state": state, "job": self._job_payload(job)})
+            error_keys = {
+                "preparation_failed": "error.preparation_failed",
+                "expired": "error.job_expired",
+                "connection_failed": "error.connection_failed",
+                "printer_busy": "error.printer_busy",
+                "unknown": "error.send_unknown",
+            }
+            if state in error_keys:
+                self._error(status, error_keys[state], state=state, fields={"job": self._job_payload(job)})
+            else:
+                self._json(status, {"state": state, "job": self._job_payload(job)})
             return
-        self._json(404, {"error": "Сторінку не знайдено."})
+        self._error(404, "error.page_not_found")
 
     def _create_job(self, token: str) -> None:
         if not self.server.upload_lock.acquire(blocking=False):
-            self._json(429, {"error": "Зараз готується інше завдання. Спробуйте пізніше."})
+            self._error(429, "error.concurrent_job")
             return
         try:
             self._prepare_job(token)
@@ -314,14 +415,14 @@ class PrintHandler(BaseHTTPRequestHandler):
     def _prepare_job(self, token: str) -> None:
         length = self._content_length()
         if length is None:
-            self._json(411, {"error": "Не вдалося визначити розмір файлу."})
+            self._error(411, "error.content_length")
             return
         if not 1 <= length <= MAX_UPLOAD_BYTES:
-            self._json(413, {"error": "Файл перевищує дозволений розмір 20 МіБ."})
+            self._error(413, "error.upload_too_large", params={"max": MAX_UPLOAD_BYTES // (1024 * 1024)})
             return
         profile, revision = self.server.profile_snapshot()
         if not profile:
-            self._json(409, {"error": "Спочатку налаштуйте принтер."})
+            self._error(409, "error.configure_printer")
             return
         if self.headers.get("X-Printer-Revision") != revision:
             self._profile_changed()
@@ -329,23 +430,23 @@ class PrintHandler(BaseHTTPRequestHandler):
         try:
             filename = unquote(self.headers.get("X-Filename", "label"), errors="strict").strip()
         except UnicodeDecodeError:
-            self._json(400, {"error": "Некоректна назва файлу."})
+            self._error(400, "error.invalid_filename")
             return
         filename = Path(filename.replace("\\", "/")).name[:255]
         extension = Path(filename).suffix.lower()
         if extension not in {".pdf", ".zpl"}:
-            self._json(400, {"error": "Оберіть PDF або ZPL файл."})
+            self._error(400, "error.file_type")
             return
         contents = self.rfile.read(length)
         if len(contents) != length:
-            self._json(400, {"error": "Не вдалося повністю отримати файл."})
+            self._error(400, "error.incomplete_upload")
             return
         file_type = "pdf" if extension == ".pdf" else "zpl"
         if file_type == "pdf" and not contents.startswith(b"%PDF-"):
-            self._json(400, {"error": "Файл не має заголовка PDF."})
+            self._error(400, "error.invalid_pdf_header")
             return
         if file_type == "zpl" and not contents:
-            self._json(400, {"error": "ZPL файл порожній."})
+            self._error(400, "error.empty_zpl")
             return
 
         def convert(source: Path, directory: Path, selected_profile: PrinterProfile) -> int:
@@ -361,12 +462,23 @@ class PrintHandler(BaseHTTPRequestHandler):
             job = self.server.job_store.create(
                 token, profile, filename, file_type, contents, convert, profile_revision=revision
             )
-        except OverflowError as exc:
-            self._json(429, {"error": str(exc)})
+        except LocalizedOverflowError as exc:
+            self._error(429, exc.key, params=exc.params)
+            return
+        except OverflowError:
+            self._error(429, "error.job_storage_full")
+            return
+        except LocalizedValueError as exc:
+            logger.warning("job preparation failed type=%s code=%s", file_type, exc.key)
+            self._error(400, exc.key, params=exc.params)
             return
         except (ValueError, OSError) as exc:
-            logger.warning("job preparation failed type=%s", file_type)
-            self._json(400, {"error": str(exc) or "Не вдалося підготувати файл."})
+            logger.warning("job preparation failed type=%s error_type=%s", file_type, type(exc).__name__)
+            self._error(400, "error.unexpected")
+            return
+        except Exception:
+            logger.exception("unexpected job preparation failure type=%s", file_type)
+            self._error(500, "error.unexpected")
             return
         self._json(201, self._job_payload(job))
 

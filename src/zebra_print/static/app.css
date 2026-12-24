@@ -21,7 +21,9 @@ button { cursor: pointer; }
 .brand { display: inline-flex; gap: 11px; align-items: center; color: var(--ink); text-decoration: none; font: 800 17px "Segoe UI", sans-serif; letter-spacing: -.5px; }
 .brand-mark { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 9px; background: var(--blue); color: white; font: 800 16px "Segoe UI", sans-serif; }
 .local-pill { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid #e5e9e7; border-radius: 20px; color: #67726d; background: #fff; font-size: 11px; }
-.local-pill span, .connection-dot { width: 7px; height: 7px; border-radius: 50%; background: #39a778; }
+.local-pill > span:first-child, .connection-dot { width: 7px; height: 7px; border-radius: 50%; background: #39a778; }
+.language-control { display: flex; align-items: center; gap: 7px; color: #67726d; font-size: 11px; }
+.language-control select { max-width: 150px; min-height: 32px; padding: 0 8px; border: 1px solid #e5e9e7; border-radius: 6px; color: var(--ink); background: white; font-size: 11px; }
 .intro { padding: 47px 0 30px; }
 .eyebrow { margin: 0 0 11px; color: #5876bb; font-size: 10px; font-weight: 700; letter-spacing: 1.6px; }
 h1, h2, h3, p { margin-top: 0; }
@@ -99,7 +101,7 @@ button:focus-visible { outline: 3px solid #2058d555; outline-offset: 2px; }
 [hidden] { display: none !important; }
 @media (max-width: 760px) {
   .shell { padding: 0 20px; }
-  .topbar { height: 66px; }
+  .topbar { height: auto; min-height: 66px; gap: 8px; }
   .intro { padding: 35px 0 24px; }
   h1 { font-size: 26px; }
   .workspace { grid-template-columns: minmax(0, 1fr); gap: 14px; }
@@ -110,6 +112,11 @@ button:focus-visible { outline: 3px solid #2058d555; outline-offset: 2px; }
   .confirmation-actions button { width: 100%; }
   footer { gap: 10px; line-height: 1.45; }
   footer span:last-child { text-align: right; }
+}
+@media (max-width: 480px) {
+  .topbar { flex-wrap: wrap; padding: 10px 0; }
+  .language-control { flex-basis: 100%; justify-content: flex-end; }
+  .language-control select { max-width: 180px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
