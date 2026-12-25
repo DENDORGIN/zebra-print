@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import io
 import math
+from collections.abc import Callable
+
 import qrcode
 from barcode import Code128
 from barcode.writer import ImageWriter
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from zebra_print.i18n import LocalizedValueError
+from zebra_print.image_assets import MAX_IMAGE_PIXELS, rasterize_svgs, validate_image
 from zebra_print.pdf import MAX_RENDER_PIXELS, image_to_zpl, label_bitmap
 from zebra_print.profiles import PrinterProfile
 
@@ -188,7 +191,20 @@ def _draw_code128(
     _draw_text(image, value, (x, text_y, width, y + height - text_y), element_number)
 
 
-def render_label(elements: object, profile: PrinterProfile) -> tuple[Image.Image, bytes]:
+def _fit_image(source: Image.Image, bounds: tuple[int, int, int, int]) -> Image.Image:
+    width, height = bounds[2:]
+    rgba = source.convert("RGBA")
+    background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+    background.alpha_composite(rgba)
+    fitted = ImageOps.grayscale(background)
+    return ImageOps.contain(fitted, (width, height), method=Image.Resampling.LANCZOS)
+
+
+def render_label(
+    elements: object,
+    profile: PrinterProfile,
+    asset_loader: Callable[[str, str, str], bytes] | None = None,
+) -> tuple[Image.Image, bytes]:
     """Render a bounded element list to the exact preview and ZPL raster."""
     if not isinstance(elements, list) or not 1 <= len(elements) <= MAX_ELEMENTS:
         raise LocalizedValueError("error.layout_invalid", {"max": MAX_ELEMENTS})
@@ -196,11 +212,15 @@ def render_label(elements: object, profile: PrinterProfile) -> tuple[Image.Image
         raise LocalizedValueError("error.raster_too_large")
     canvas = Image.new("L", (profile.width_dots, profile.height_dots), 255)
     dots_per_mm = 8 if profile.dpi == 203 else 12
+    prepared_elements: list[tuple[int, str, str, tuple[int, int, int, int], Image.Image | None, int | None]] = []
+    svg_jobs: list[tuple[bytes, int, int]] = []
+    source_image_pixels = 0
+    target_image_pixels = 0
     for index, element in enumerate(elements, start=1):
         if not isinstance(element, dict):
             raise LocalizedValueError("error.layout_invalid", {"max": MAX_ELEMENTS})
         element_type = element.get("type")
-        if element_type not in {"text", "qr", "code128"}:
+        if element_type not in {"text", "qr", "code128", "image"}:
             raise LocalizedValueError("error.layout_invalid", {"max": MAX_ELEMENTS})
         x_mm = _number(element.get("x_mm"), index)
         y_mm = _number(element.get("y_mm"), index)
@@ -228,12 +248,57 @@ def render_label(elements: object, profile: PrinterProfile) -> tuple[Image.Image
         ):
             raise LocalizedValueError("error.layout_bounds", {"number": index})
         value = _text(element.get("value"), index)
+        image_source = None
+        svg_index = None
+        if element_type == "image":
+            asset_id = element.get("asset_id")
+            asset_sha256 = element.get("asset_sha256")
+            asset_format = element.get("asset_format")
+            if (
+                asset_loader is None
+                or not isinstance(asset_id, str)
+                or not isinstance(asset_sha256, str)
+                or asset_format not in {"png", "svg"}
+            ):
+                raise LocalizedValueError("error.template_corrupt")
+            contents = asset_loader(asset_id, asset_sha256, asset_format)
+            actual_format, safe_contents, source_width, source_height = validate_image(contents)
+            if actual_format != asset_format or safe_contents != contents:
+                raise LocalizedValueError("error.template_corrupt")
+            source_image_pixels += source_width * source_height
+            target_image_pixels += bounds[2] * bounds[3]
+            if source_image_pixels > MAX_IMAGE_PIXELS or target_image_pixels > MAX_IMAGE_PIXELS:
+                raise LocalizedValueError("error.image_too_large")
+            if asset_format == "svg":
+                svg_index = len(svg_jobs)
+                svg_jobs.append((safe_contents, bounds[2], bounds[3]))
+            else:
+                try:
+                    with Image.open(io.BytesIO(safe_contents)) as source:
+                        source.load()
+                        image_source = _fit_image(source, bounds)
+                except (OSError, ValueError) as exc:
+                    raise LocalizedValueError("error.template_corrupt") from exc
+        prepared_elements.append((index, element_type, value, bounds, image_source, svg_index))
+
+    svg_images = rasterize_svgs(svg_jobs)
+    for index, element_type, value, bounds, image_source, svg_index in prepared_elements:
         if element_type == "text":
             _draw_text(canvas, value, bounds, index)
         elif element_type == "qr":
             _draw_qr(canvas, value, bounds, index)
-        else:
+        elif element_type == "code128":
             _draw_code128(canvas, value, bounds, profile.dpi, index)
+        else:
+            if svg_index is not None:
+                image_source = _fit_image(svg_images[svg_index], bounds)
+            if image_source is None:
+                raise LocalizedValueError("error.template_corrupt")
+            x, y, width, height = bounds
+            canvas.paste(
+                image_source,
+                (x + (width - image_source.width) // 2, y + (height - image_source.height) // 2),
+            )
 
     raster = label_bitmap(canvas)
     zpl = image_to_zpl(raster)

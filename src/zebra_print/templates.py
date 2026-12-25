@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -19,6 +20,16 @@ from typing import Iterator
 
 from zebra_print.i18n import LocalizedValueError
 from zebra_print.profiles import MEDIA_BY_ID
+from zebra_print.template_assets import (
+    cleanup_unreferenced_assets,
+    initialize_asset_store,
+    promote_assets,
+    read_asset,
+    remove_staged_assets,
+    rollback_promoted_assets,
+    upload_asset as store_upload_asset,
+    verify_asset_reference,
+)
 
 SCHEMA_VERSION = 1
 MAX_TEMPLATES = 100
@@ -29,7 +40,9 @@ MAX_TEXT_LENGTH = 512
 MAX_QR_BYTES = 512
 MAX_CODE128_LENGTH = 80
 _ID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+_HASH_PATTERN = re.compile(r"[0-9a-f]{64}")
 _LOCK_NAME = ".zebra-print-templates.lock"
+logger = logging.getLogger("zebra_print.templates")
 
 
 def _now() -> str:
@@ -71,6 +84,7 @@ class TemplateStore:
             os.fchmod(directory_fd, 0o700)
         finally:
             os.close(directory_fd)
+        initialize_asset_store(self.root)
         self._thread_lock = threading.RLock()
 
     @contextmanager
@@ -138,13 +152,16 @@ class TemplateStore:
         media = MEDIA_BY_ID[media_id]
         clean_elements: list[dict[str, object]] = []
         for element in elements:
-            if not isinstance(element, dict) or set(element) != {
-                "type", "value", "x_mm", "y_mm", "width_mm", "height_mm",
-            }:
+            base_keys = {"type", "value", "x_mm", "y_mm", "width_mm", "height_mm"}
+            image_keys = base_keys | {"asset_id", "asset_sha256", "asset_format"}
+            if not isinstance(element, dict):
                 raise LocalizedValueError("error.template_invalid")
             element_type = element.get("type")
+            if not isinstance(element_type, str) or element_type not in {"text", "qr", "code128", "image"}:
+                raise LocalizedValueError("error.template_invalid")
+            required_keys = image_keys if element_type == "image" else base_keys
             value = element.get("value")
-            if not isinstance(element_type, str) or element_type not in {"text", "qr", "code128"} or not isinstance(value, str) or not value:
+            if set(element) != required_keys or not isinstance(value, str) or not value:
                 raise LocalizedValueError("error.template_invalid")
             if any(ord(char) < 32 or ord(char) == 127 for char in value):
                 raise LocalizedValueError("error.template_invalid")
@@ -160,6 +177,16 @@ class TemplateStore:
                 raise LocalizedValueError("error.template_invalid")
             if element_type == "text" and len(value) > MAX_TEXT_LENGTH:
                 raise LocalizedValueError("error.template_invalid")
+            if element_type == "image":
+                if (
+                    len(value) > 255
+                    or not isinstance(element.get("asset_id"), str)
+                    or not _ID_PATTERN.fullmatch(element["asset_id"])
+                    or not isinstance(element.get("asset_sha256"), str)
+                    or not _HASH_PATTERN.fullmatch(element["asset_sha256"])
+                    or element.get("asset_format") not in {"png", "svg"}
+                ):
+                    raise LocalizedValueError("error.template_invalid")
             bounds: dict[str, float] = {}
             for key in ("x_mm", "y_mm", "width_mm", "height_mm"):
                 raw = element.get(key)
@@ -181,18 +208,24 @@ class TemplateStore:
                 or bounds["y_mm"] + bounds["height_mm"] > media.height_mm
             ):
                 raise LocalizedValueError("error.template_invalid")
-            clean_elements.append({
+            clean_element: dict[str, object] = {
                 "type": element_type,
                 "value": value,
                 "x_mm": element["x_mm"],
                 "y_mm": element["y_mm"],
                 "width_mm": element["width_mm"],
                 "height_mm": element["height_mm"],
-            })
+            }
+            if element_type == "image":
+                clean_element.update({
+                    "asset_id": element["asset_id"],
+                    "asset_sha256": element["asset_sha256"],
+                    "asset_format": element["asset_format"],
+                })
+            clean_elements.append(clean_element)
         return name.strip(), media_id, clean_elements
 
-    @classmethod
-    def _validate_record(cls, data: object, identifier: str) -> dict[str, object]:
+    def _validate_record(self, data: object, identifier: str, directory_fd: int) -> dict[str, object]:
         if not isinstance(data, dict):
             raise LocalizedValueError("error.template_corrupt")
         if type(data.get("schema_version")) is int and data["schema_version"] != SCHEMA_VERSION:
@@ -203,11 +236,17 @@ class TemplateStore:
         if data.get("id") != identifier:
             raise LocalizedValueError("error.template_corrupt")
         try:
-            name, media_id, elements = cls._validate_model({
+            name, media_id, elements = self._validate_model({
                 "name": data.get("name"),
                 "media_id": data.get("media_id"),
                 "elements": data.get("elements"),
             }, allow_empty=True)
+        except LocalizedValueError as exc:
+            raise LocalizedValueError("error.template_corrupt") from exc
+        try:
+            for element in elements:
+                if element["type"] == "image":
+                    verify_asset_reference(directory_fd, element)
         except LocalizedValueError as exc:
             raise LocalizedValueError("error.template_corrupt") from exc
         created_at = data.get("created_at")
@@ -261,7 +300,7 @@ class TemplateStore:
             data = json.loads(chunks, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError) as exc:
             raise LocalizedValueError("error.template_corrupt") from exc
-        return self._validate_record(data, identifier)
+        return self._validate_record(data, identifier, directory_fd)
 
     @staticmethod
     def _encode(record: dict[str, object]) -> bytes:
@@ -346,7 +385,29 @@ class TemplateStore:
         with self._locked_directory() as directory_fd:
             return self._read_record(directory_fd, identifier)
 
-    def create(self, data: object) -> dict[str, object]:
+    def upload_asset(self, owner: str, contents: bytes) -> dict[str, object]:
+        with self._locked_directory() as directory_fd:
+            return store_upload_asset(directory_fd, owner, contents)
+
+    def get_asset(
+        self, asset_id: str, asset_sha256: str, asset_format: str, owner: str | None = None,
+    ) -> bytes:
+        element: dict[str, object] = {
+            "type": "image",
+            "asset_id": asset_id,
+            "asset_sha256": asset_sha256,
+            "asset_format": asset_format,
+        }
+        with self._locked_directory() as directory_fd:
+            return read_asset(directory_fd, element, owner)
+
+    def _cleanup_assets(self, directory_fd: int) -> None:
+        try:
+            cleanup_unreferenced_assets(directory_fd)
+        except OSError as exc:
+            logger.warning("image asset cleanup failed error_type=%s", type(exc).__name__)
+
+    def create(self, data: object, owner: str | None = None) -> dict[str, object]:
         name, media_id, elements = self._validate_model(data)
         self._reject_overlaps(elements)
         identifier = str(uuid.uuid4())
@@ -367,10 +428,20 @@ class TemplateStore:
                 raise LocalizedValueError("error.template_library_full", {"max": MAX_TEMPLATES})
             if size + len(content) > MAX_LIBRARY_BYTES:
                 raise LocalizedValueError("error.template_library_full", {"max": MAX_TEMPLATES})
-            self._atomic_write(directory_fd, f"{identifier}.json", content)
+            promoted = promote_assets(directory_fd, elements, owner)
+            try:
+                self._atomic_write(directory_fd, f"{identifier}.json", content)
+            except BaseException:
+                rollback_promoted_assets(directory_fd, owner, promoted)
+                raise
+            try:
+                remove_staged_assets(directory_fd, elements, owner)
+            except OSError as exc:
+                logger.warning("staged image cleanup failed error_type=%s", type(exc).__name__)
+            self._cleanup_assets(directory_fd)
         return record
 
-    def update(self, identifier: str, data: object) -> dict[str, object]:
+    def update(self, identifier: str, data: object, owner: str | None = None) -> dict[str, object]:
         name, media_id, elements = self._validate_model(data)
         self._reject_overlaps(elements)
         content: bytes
@@ -390,7 +461,17 @@ class TemplateStore:
             old_size = os.stat(self._record_name(identifier), dir_fd=directory_fd, follow_symlinks=False).st_size
             if size - old_size + len(content) > MAX_LIBRARY_BYTES:
                 raise LocalizedValueError("error.template_library_full", {"max": MAX_TEMPLATES})
-            self._atomic_write(directory_fd, self._record_name(identifier), content)
+            promoted = promote_assets(directory_fd, elements, owner)
+            try:
+                self._atomic_write(directory_fd, self._record_name(identifier), content)
+            except BaseException:
+                rollback_promoted_assets(directory_fd, owner, promoted)
+                raise
+            try:
+                remove_staged_assets(directory_fd, elements, owner)
+            except OSError as exc:
+                logger.warning("staged image cleanup failed error_type=%s", type(exc).__name__)
+            self._cleanup_assets(directory_fd)
         return record
 
     def delete(self, identifier: str) -> bool:
@@ -398,4 +479,5 @@ class TemplateStore:
             self._read_record(directory_fd, identifier)
             os.unlink(self._record_name(identifier), dir_fd=directory_fd)
             os.fsync(directory_fd)
+            self._cleanup_assets(directory_fd)
         return True

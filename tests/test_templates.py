@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import io
+import os
+import shutil
 import subprocess
 import stat
 import sys
 import threading
+import time
 import uuid
 
 import pytest
+from PIL import Image
 
 from zebra_print.i18n import LocalizedValueError
-from zebra_print.templates import TemplateStore
+from zebra_print.templates import TemplateStore, template_content_revision
 
 
 def _layout(name="Synthetic layout"):
@@ -20,6 +26,30 @@ def _layout(name="Synthetic layout"):
         "elements": [
             {"type": "text", "value": "DEMO-42", "x_mm": 2, "y_mm": 2, "width_mm": 20, "height_mm": 8}
         ],
+    }
+
+
+def _png_bytes():
+    output = io.BytesIO()
+    Image.new("RGBA", (4, 2), (20, 40, 60, 128)).save(output, format="PNG")
+    return output.getvalue()
+
+
+def _image_layout(asset, name="Synthetic image layout"):
+    return {
+        "name": name,
+        "media_id": "40x25",
+        "elements": [{
+            "type": "image",
+            "value": "synthetic-logo.png",
+            "x_mm": 4,
+            "y_mm": 4,
+            "width_mm": 24,
+            "height_mm": 10,
+            "asset_id": asset["asset_id"],
+            "asset_sha256": asset["asset_sha256"],
+            "asset_format": asset["asset_format"],
+        }],
     }
 
 
@@ -195,3 +225,123 @@ def test_parallel_template_creates_respect_library_limit(tmp_path, monkeypatch):
     assert failures == ["error.template_library_full"] * 5
     assert len({template["id"] for template in created}) == 3
     assert len(store.list_templates()[0]) == 3
+
+
+def test_image_assets_are_private_session_scoped_and_committed_with_v1_template(tmp_path):
+    root = tmp_path / "templates"
+    store = TemplateStore(root)
+    owner = "synthetic-session-owner"
+    contents = _png_bytes()
+    asset = store.upload_asset(owner, contents)
+    owner_directory = root / "assets" / "staged" / hashlib.sha256(owner.encode()).hexdigest()
+    staged_path = owner_directory / f"{asset['asset_id']}.png"
+    permanent_path = root / "assets" / f"{asset['asset_id']}.png"
+
+    assert asset["asset_format"] == "png"
+    assert asset["asset_sha256"] == hashlib.sha256(contents).hexdigest()
+    assert (asset["width"], asset["height"]) == (4, 2)
+    assert stat.S_IMODE((root / "assets").stat().st_mode) == 0o700
+    assert stat.S_IMODE(owner_directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE(staged_path.stat().st_mode) == 0o600
+    assert not permanent_path.exists()
+    _expect_error("template_invalid", lambda: store.create(_image_layout(asset), owner="other-session"))
+    assert not permanent_path.exists()
+    assert staged_path.read_bytes() == contents
+
+    saved = store.create(_image_layout(asset), owner=owner)
+    assert saved["schema_version"] == 1
+    assert store.get(saved["id"]) == saved
+    assert permanent_path.read_bytes() == contents
+    assert stat.S_IMODE(permanent_path.stat().st_mode) == 0o600
+    assert not staged_path.exists()
+    assert store.get_asset(asset["asset_id"], asset["asset_sha256"], "png") == contents
+    assert TemplateStore(root).get(saved["id"]) == saved
+
+
+def test_image_asset_template_write_failure_restores_staging_and_keeps_no_record(tmp_path, monkeypatch):
+    root = tmp_path / "templates"
+    store = TemplateStore(root)
+    owner = "synthetic-session-owner"
+    asset = store.upload_asset(owner, _png_bytes())
+    staged_path = root / "assets" / "staged" / hashlib.sha256(owner.encode()).hexdigest() / f"{asset['asset_id']}.png"
+    permanent_path = root / "assets" / f"{asset['asset_id']}.png"
+
+    def fail_write(*_args):
+        raise OSError("synthetic atomic-write failure")
+
+    monkeypatch.setattr(store, "_atomic_write", fail_write)
+    with pytest.raises(OSError):
+        store.create(_image_layout(asset), owner=owner)
+
+    assert staged_path.is_file()
+    assert not permanent_path.exists()
+    assert store.list_templates()[0] == []
+
+
+def test_image_asset_update_retains_recent_orphan_then_removes_it_after_grace_period(tmp_path):
+    root = tmp_path / "templates"
+    store = TemplateStore(root)
+    owner = "synthetic-session-owner"
+    asset = store.upload_asset(owner, _png_bytes())
+    saved = store.create(_image_layout(asset), owner=owner)
+    asset_path = root / "assets" / f"{asset['asset_id']}.png"
+    assert asset_path.is_file()
+
+    updated = store.update(saved["id"], _layout("No image"))
+
+    assert updated["elements"] == _layout("No image")["elements"]
+    assert asset_path.is_file()
+    stale_time = time.time() - 25 * 60 * 60
+    os.utime(asset_path, (stale_time, stale_time))
+    store.delete(updated["id"])
+    assert not asset_path.exists()
+
+
+def test_image_asset_copy_and_delete_keep_shared_asset_until_last_template_is_removed(tmp_path):
+    root = tmp_path / "templates"
+    store = TemplateStore(root)
+    owner = "synthetic-session-owner"
+    asset = store.upload_asset(owner, _png_bytes())
+    original = store.create(_image_layout(asset, "Original"), owner=owner)
+    copy = store.create(_image_layout(asset, "Copy"), owner="other-session")
+    asset_path = root / "assets" / f"{asset['asset_id']}.png"
+
+    assert store.delete(original["id"])
+    assert asset_path.is_file()
+    assert store.get(copy["id"]) == copy
+    assert store.delete(copy["id"])
+    assert asset_path.is_file()
+    stale_time = time.time() - 25 * 60 * 60
+    os.utime(asset_path, (stale_time, stale_time))
+    store.create(_layout("Cleanup trigger"))
+    assert not asset_path.exists()
+
+
+def test_invalid_image_upload_does_not_create_staged_assets(tmp_path):
+    store = TemplateStore(tmp_path / "templates")
+
+    _expect_error("image_invalid", lambda: store.upload_asset("synthetic-session-owner", b"not an image"))
+
+    staged = store.root / "assets" / "staged"
+    assert list(staged.iterdir()) == []
+
+
+def test_image_assets_survive_library_backup_restore_and_are_part_of_revision(tmp_path):
+    root = tmp_path / "templates"
+    store = TemplateStore(root)
+    owner = "synthetic-session-owner"
+    contents = _png_bytes()
+    asset = store.upload_asset(owner, contents)
+    saved = store.create(_image_layout(asset), owner=owner)
+    backup = tmp_path / "restored-templates"
+    shutil.copytree(root, backup)
+    restored = TemplateStore(backup)
+
+    assert restored.get(saved["id"]) == saved
+    assert restored.get_asset(asset["asset_id"], asset["asset_sha256"], "png") == contents
+    changed = json.loads(json.dumps(saved))
+    changed["elements"][0]["asset_sha256"] = "f" * 64
+    assert template_content_revision(changed) != template_content_revision(saved)
+
+    (backup / "assets" / f"{asset['asset_id']}.png").write_bytes(b"corrupt image bytes")
+    _expect_error("template_corrupt", lambda: restored.get(saved["id"]))

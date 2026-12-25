@@ -33,6 +33,8 @@ test("home page separates accessible print and layout tabs", () => {
   assert.match(template, /id="ready-template-add"/);
   assert.match(template, /id="template-save-as"/);
   assert.match(template, /id="editor-center"[^>]*type="button"[^>]*data-i18n="editor\.center"/);
+  assert.match(template, /id="editor-add-image"[^>]*type="button"[^>]*data-i18n="editor\.add_image"/);
+  assert.match(template, /class="editor-image-help"[^>]*data-i18n="editor\.image_help"/);
   assert.match(template, /id="editor-preview-board"[^>]*role="img"/);
   assert.match(template, /<img id="editor-preview-image" class="editor-preview-image" alt="" hidden>/);
   assert.match(template, /id="editor-preview-status"[^>]*role="status"[^>]*aria-live="polite"/);
@@ -900,6 +902,65 @@ test("editor preview debounces, ignores stale responses, marks invalid geometry,
   assert.doesNotMatch(ui.element("#editor-preview-elements").children[0].className, /is-overlap/);
   assert.doesNotMatch(ui.element("#editor-preview-elements").children[1].className, /is-overlap/);
   assert.equal(ui.element("#template-save").disabled, false);
+});
+
+test("image editor uploads a local file, previews its reference, and saves asset metadata", async () => {
+  const ui = await fixture();
+  ui.element("#editor-add-image").events.click();
+  const fieldset = ui.element("#editor-elements").children[0];
+  const fileInput = fieldset.children[2].children[1];
+  const file = {name: "synthetic-logo.png", size: 128};
+  fileInput.files = [file];
+  fileInput.events.change();
+
+  const upload = ui.requests[0];
+  assert.equal(upload.url, "/templates/assets");
+  assert.equal(upload.method, "POST");
+  assert.equal(upload.headers["X-CSRF-Token"], "test-csrf");
+  assert.equal(upload.body, file);
+  upload.respond({
+    asset_id: "a3b7c84a-6127-4a2c-9b43-b9b5503b4e14",
+    asset_sha256: "b".repeat(64), asset_format: "png",
+  }, 201);
+  await nextTurn();
+  await nextTurn();
+
+  assert.equal(fieldset.children[1].children[1].value, file.name);
+  assert.equal(ui.element("#template-save").disabled, true);
+  ui.element("#template-name").value = "Image fixture";
+  ui.element("#template-name").events.input();
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.deepEqual(JSON.parse(ui.previewRequests[0].body).elements[0], {
+    type: "image", value: file.name, x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 15,
+    asset_id: "a3b7c84a-6127-4a2c-9b43-b9b5503b4e14", asset_sha256: "b".repeat(64), asset_format: "png",
+  });
+
+  const saving = ui.element("#template-save").events.click();
+  const save = ui.requests[1];
+  assert.equal(save.url, "/templates");
+  assert.equal(JSON.parse(save.body).elements[0].asset_id, "a3b7c84a-6127-4a2c-9b43-b9b5503b4e14");
+  save.respond({
+    schema_version: 1, id: "image-template", name: "Image fixture", media_id: "40x25",
+    elements: JSON.parse(save.body).elements,
+    created_at: "2026-12-25T12:00:00Z", updated_at: "2026-12-25T12:00:00Z",
+  }, 201);
+  await saving;
+  assert.equal(ui.element("#template-status").textContent, "Макет «Image fixture» збережено в локальній бібліотеці.");
+});
+
+test("image editor rejects other file extensions and oversized local files before upload", async () => {
+  const ui = await fixture();
+  ui.element("#editor-add-image").events.click();
+  const fileInput = ui.element("#editor-elements").children[0].children[2].children[1];
+  fileInput.files = [{name: "synthetic.jpg", size: 128}];
+  fileInput.events.change();
+  assert.equal(ui.requests.length, 0);
+  assert.match(ui.element("#template-status").textContent, /PNG|SVG/);
+
+  fileInput.files = [{name: "oversized.png", size: 2 * 1024 * 1024 + 1}];
+  fileInput.events.change();
+  assert.equal(ui.requests.length, 0);
+  assert.match(ui.element("#template-status").textContent, /ліміт/);
 });
 
 test("centering independently aligns every editor element to the selected media", async () => {

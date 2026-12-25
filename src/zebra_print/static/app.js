@@ -54,6 +54,7 @@
   const templateSaveButton = document.querySelector("#template-save");
   const templateSaveAsButton = document.querySelector("#template-save-as");
   const templateDeleteButton = document.querySelector("#template-delete");
+  const editorAddImageButton = document.querySelector("#editor-add-image");
   const settings = document.querySelector("#printer-settings");
   const settingsToggle = document.querySelector("#settings-toggle");
   const saveButton = settings.querySelector('button[type="submit"]');
@@ -64,6 +65,7 @@
   const editorPreviewElements = document.querySelector("#editor-preview-elements");
   const editorPreviewStatus = document.querySelector("#editor-preview-status");
   const languageSelect = document.querySelector("#language-select");
+  const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
   let selectedFile = null;
   let activeJob = null;
   let previewJob = null;
@@ -315,7 +317,7 @@
         && Number.isFinite(x + width) && Number.isFinite(y + height);
       return {
         item, index, values, validGeometry,
-        invalid: !validMedia || !validGeometry || !item.value.value,
+        invalid: !validMedia || !validGeometry || !item.value.value || (item.type === "image" && !item.assetId),
         outside: validMedia && validGeometry
           && (x < 0 || y < 0 || x + width > mediaWidth || y + height > mediaHeight),
       };
@@ -382,14 +384,16 @@
       || Boolean(batchId && !completedBatch) || !readyTemplateSelect.value || (!completedBatch && queueItems.length >= 10);
     templateNewButton.disabled = saving || preparing || sending || confirming;
     templateOpenButton.disabled = saving || preparing || sending || confirming || !librarySelect.value;
-    const overlaps = editorLayoutState().overlaps.size > 0;
-    templateSaveButton.disabled = saving || preparing || sending || confirming || overlaps || !templateNameInput.value.trim();
-    templateSaveAsButton.disabled = saving || preparing || sending || confirming || overlaps || !templateNameInput.value.trim();
+    const layoutState = editorLayoutState();
+    const overlaps = layoutState.overlaps.size > 0;
+    const incompleteImage = layoutState.elements.some((entry) => entry.item.type === "image" && entry.invalid);
+    templateSaveButton.disabled = saving || preparing || sending || confirming || overlaps || incompleteImage || !templateNameInput.value.trim();
+    templateSaveAsButton.disabled = saving || preparing || sending || confirming || overlaps || incompleteImage || !templateNameInput.value.trim();
     templateDeleteButton.disabled = saving || preparing || sending || confirming || !librarySelect.value;
     templateNameInput.disabled = saving || preparing || sending || confirming;
     editorMediaSelect.disabled = saving || preparing || sending || confirming;
     for (const item of editorElements) item.node.disabled = saving || preparing || sending || confirming;
-    for (const id of ["#editor-add-text", "#editor-add-qr", "#editor-add-code128", "#editor-center"]) {
+    for (const id of ["#editor-add-text", "#editor-add-qr", "#editor-add-code128", "#editor-add-image", "#editor-center"]) {
       document.querySelector(id).disabled = saving || preparing || sending || confirming;
     }
   };
@@ -505,7 +509,7 @@
     buttonText("file.prepare");
   };
   const editorTypeKey = (type) => ({
-    text: "editor.type_text", qr: "editor.type_qr", code128: "editor.type_code128",
+    text: "editor.type_text", qr: "editor.type_qr", code128: "editor.type_code128", image: "editor.type_image",
   }[type]);
   const updateEditorLabels = () => {
     editorElements.forEach((item, index) => {
@@ -594,14 +598,22 @@
       return;
     }
     setEditorPreviewStatus([...warnings, t("editor.preview_pending")], warnings.length ? "error" : "");
-    const elements = state.elements.map(({item}) => ({
-      type: item.type,
-      value: item.value.value,
-      x_mm: Number(item.x.value),
-      y_mm: Number(item.y.value),
-      width_mm: Number(item.width.value),
-      height_mm: Number(item.height.value),
-    }));
+    const elements = state.elements.map(({item}) => {
+      const element = {
+        type: item.type,
+        value: item.value.value,
+        x_mm: Number(item.x.value),
+        y_mm: Number(item.y.value),
+        width_mm: Number(item.width.value),
+        height_mm: Number(item.height.value),
+      };
+      if (item.type === "image" && item.assetId) {
+        element.asset_id = item.assetId;
+        element.asset_sha256 = item.assetSha256;
+        element.asset_format = item.assetFormat;
+      }
+      return element;
+    });
     const mediaId = editorMediaSelect.value;
     editorPreviewTimer = setTimeout(async () => {
       try {
@@ -682,6 +694,41 @@
     if (changed) markEditorChanged();
     setTemplateStatus(templateStatus, "editor.centered", "success");
   };
+  const uploadEditorImage = async (item, file) => {
+    const extension = file.name.split(".").pop().toLowerCase();
+    if (!new Set(["png", "svg"]).has(extension)) {
+      setTemplateStatus(templateStatus, "error.image_invalid", "error");
+      return;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      setTemplateStatus(templateStatus, "error.image_too_large", "error");
+      return;
+    }
+    saving = true;
+    refreshControls();
+    setTemplateStatus(templateStatus, "editor.image_uploading");
+    try {
+      const response = await fetch("/templates/assets", {
+        method: "POST",
+        headers: {"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf},
+        body: file,
+        cache: "no-store",
+      });
+      const asset = await readResponse(response);
+      item.assetId = asset.asset_id;
+      item.assetSha256 = asset.asset_sha256;
+      item.assetFormat = asset.asset_format;
+      item.value.value = file.name;
+      item.fileInput.value = "";
+      markEditorChanged();
+      setTemplateStatus(templateStatus, "editor.image_uploaded", "success", {name: file.name});
+    } catch (error) {
+      setTemplateStatus(templateStatus, error.errorCode || "error.request_not_completed", "error", error.errorParams || {});
+    } finally {
+      saving = false;
+      refreshControls();
+    }
+  };
   const addEditorElement = (type, {markDirty = true, focus = true} = {}) => {
     if (editorElements.length >= 20) {
       showStatus("error.layout_invalid", "error", {max: 20});
@@ -689,6 +736,7 @@
     }
     const item = {
       type,
+      id: nextEditorElementId++,
       node: document.createElement("fieldset"),
       legend: document.createElement("legend"),
       removeButton: document.createElement("button"),
@@ -698,23 +746,42 @@
     const valueLabel = document.createElement("label");
     valueLabel.className = "editor-value";
     const valueTitle = document.createElement("span");
-    valueTitle.setAttribute("data-i18n", "editor.value");
-    valueTitle.textContent = t("editor.value");
+    const valueKey = type === "image" ? "editor.image_name" : "editor.value";
+    valueTitle.setAttribute("data-i18n", valueKey);
+    valueTitle.textContent = t(valueKey);
     item.value = document.createElement("input");
     item.value.type = "text";
-    item.value.maxLength = type === "code128" ? 80 : 512;
+    item.value.maxLength = type === "code128" ? 80 : type === "image" ? 255 : 512;
     item.value.autocomplete = "off";
+    item.value.readOnly = type === "image";
     item.value.addEventListener("input", markEditorChanged);
     valueLabel.appendChild(valueTitle);
     valueLabel.appendChild(item.value);
     item.node.appendChild(valueLabel);
+    if (type === "image") {
+      const imageLabel = document.createElement("label");
+      imageLabel.className = "editor-image-upload";
+      const imageTitle = document.createElement("span");
+      imageTitle.setAttribute("data-i18n", "editor.image_file");
+      imageTitle.textContent = t("editor.image_file");
+      item.fileInput = document.createElement("input");
+      item.fileInput.type = "file";
+      item.fileInput.accept = ".png,.svg,image/png,image/svg+xml";
+      item.fileInput.addEventListener("change", () => {
+        const file = item.fileInput.files?.[0];
+        if (file) void uploadEditorImage(item, file);
+      });
+      imageLabel.appendChild(imageTitle);
+      imageLabel.appendChild(item.fileInput);
+      item.node.appendChild(imageLabel);
+    }
     const geometry = document.createElement("div");
     geometry.className = "editor-geometry";
     const fields = [
       ["x", "editor.x", "2"],
       ["y", "editor.y", "2"],
       ["width", "editor.width", "20"],
-      ["height", "editor.height", type === "qr" ? "20" : type === "code128" ? "10" : "8"],
+      ["height", "editor.height", type === "qr" ? "20" : type === "code128" ? "10" : type === "image" ? "15" : "8"],
     ];
     for (const [field, key, initial] of fields) {
       const label = document.createElement("label");
@@ -755,14 +822,22 @@
   const editorModel = () => ({
     name: templateNameInput.value.trim(),
     media_id: editorMediaSelect.value,
-    elements: editorElements.map((item) => ({
-      type: item.type,
-      value: item.value.value,
-      x_mm: Number(item.x.value),
-      y_mm: Number(item.y.value),
-      width_mm: Number(item.width.value),
-      height_mm: Number(item.height.value),
-    })),
+    elements: editorElements.map((item) => {
+      const element = {
+        type: item.type,
+        value: item.value.value,
+        x_mm: Number(item.x.value),
+        y_mm: Number(item.y.value),
+        width_mm: Number(item.width.value),
+        height_mm: Number(item.height.value),
+      };
+      if (item.type === "image" && item.assetId) {
+        element.asset_id = item.assetId;
+        element.asset_sha256 = item.assetSha256;
+        element.asset_format = item.assetFormat;
+      }
+      return element;
+    }),
   });
   const applyEditorModel = (template) => {
     editorElements = [];
@@ -775,6 +850,11 @@
       item.y.value = String(element.y_mm);
       item.width.value = String(element.width_mm);
       item.height.value = String(element.height_mm);
+      if (element.type === "image") {
+        item.assetId = element.asset_id;
+        item.assetSha256 = element.asset_sha256;
+        item.assetFormat = element.asset_format;
+      }
     }
     templateNameInput.value = template.name;
     editorMediaSelect.value = template.media_id;
@@ -1202,6 +1282,7 @@
   document.querySelector("#editor-add-text").addEventListener("click", () => addEditorElement("text"));
   document.querySelector("#editor-add-qr").addEventListener("click", () => addEditorElement("qr"));
   document.querySelector("#editor-add-code128").addEventListener("click", () => addEditorElement("code128"));
+  editorAddImageButton.addEventListener("click", () => addEditorElement("image"));
   editorCenterButton.addEventListener("click", centerEditorElements);
   readyTemplateSelect.addEventListener("change", refreshControls);
   librarySelect.addEventListener("change", refreshControls);

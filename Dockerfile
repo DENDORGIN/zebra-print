@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     XDG_DATA_HOME=/data/share
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends poppler-utils \
+    && apt-get install -y --no-install-recommends libcairo2 poppler-utils \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system zebra \
     && useradd --system --gid zebra --home-dir /data --create-home zebra

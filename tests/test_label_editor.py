@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import re
 
 import pytest
@@ -8,6 +9,7 @@ import zxingcpp
 from barcode import Code128
 from PIL import Image
 
+from zebra_print.image_assets import validate_image
 from zebra_print.label_editor import preview_bytes, render_label
 from zebra_print.profiles import MEDIA_PROFILES, profile_from_data
 
@@ -37,6 +39,16 @@ def _rebuild_zpl_image(zpl: bytes, size: tuple[int, int]) -> Image.Image:
         assert len(decoded) == int(sent_size) == int(raw_size)
         rebuilt.extend(byte ^ 0xFF for byte in decoded)
     return Image.frombytes("1", size, bytes(rebuilt))
+
+
+def _image_element(contents: bytes, image_format: str) -> dict[str, object]:
+    element = _element("image", "synthetic-image", x_mm=4, y_mm=4, width_mm=12, height_mm=12)
+    element.update({
+        "asset_id": "a3b7c84a-6127-4a2c-9b43-b9b5503b4e14",
+        "asset_sha256": hashlib.sha256(contents).hexdigest(),
+        "asset_format": image_format,
+    })
+    return element
 
 
 @pytest.mark.parametrize("dpi,expected_size", [(203, (800, 1200)), (300, (1200, 1800))])
@@ -150,4 +162,42 @@ def test_code128_rejects_non_printable_and_long_values():
         render_label([_element("code128", "tab\tvalue")], profile)
     with pytest.raises(ValueError):
         render_label([_element("code128", "X" * 81)], profile)
+
+
+@pytest.mark.parametrize("dpi", [203, 300])
+@pytest.mark.parametrize("image_format", ["png", "svg"])
+def test_image_preserves_aspect_ratio_and_has_same_preview_and_zpl_raster(dpi, image_format):
+    profile = profile_from_data({"host": "localhost", "dpi": dpi, "media_id": "32x25"})
+    if image_format == "png":
+        output = io.BytesIO()
+        Image.new("RGBA", (4, 2), (0, 0, 0, 255)).save(output, format="PNG")
+        contents = output.getvalue()
+    else:
+        contents = (
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2" viewBox="0 0 4 2">'
+            b'<rect width="4" height="2" fill="#000"/></svg>'
+        )
+        _, contents, _, _ = validate_image(contents)
+    element = _image_element(contents, image_format)
+    image, zpl = render_label(
+        [element], profile,
+        lambda asset_id, digest, selected_format: contents,
+    )
+    dots_per_mm = 8 if dpi == 203 else 12
+    x = 4 * dots_per_mm
+    y = 4 * dots_per_mm
+    width = 12 * dots_per_mm
+    expected_bounds = (x, y + width // 4, x + width, y + 3 * width // 4)
+
+    assert image.point(lambda pixel: 255 if pixel == 0 else 0).getbbox() == expected_bounds
+    with Image.open(io.BytesIO(preview_bytes(image))) as preview:
+        assert preview.tobytes() == image.tobytes()
+    rebuilt = _rebuild_zpl_image(zpl, image.size)
+    assert rebuilt.tobytes() == image.tobytes()
+
+
+def test_image_element_requires_a_validated_asset_loader():
+    profile = profile_from_data({"host": "localhost", "dpi": 203, "media_id": "32x25"})
+    with pytest.raises(ValueError):
+        render_label([_element("image", "missing-asset")], profile)
 

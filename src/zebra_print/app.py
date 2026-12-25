@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from zebra_print.jobs import MAX_UPLOAD_BYTES, JobStore, PrintBatch, PrintJob
+from zebra_print.image_assets import MAX_IMAGE_BYTES
 from zebra_print.label_editor import preview_bytes, render_label
 from zebra_print.i18n import (
     SUPPORTED_LANGUAGES,
@@ -317,7 +318,7 @@ class PrintHandler(BaseHTTPRequestHandler):
             status = HTTPStatus.NOT_FOUND
         elif exc.key in {
             "error.template_corrupt", "error.template_version_unknown", "error.template_library_full",
-            "error.template_media_mismatch", "error.template_changed",
+            "error.template_media_mismatch", "error.template_changed", "error.image_library_full",
         }:
             status = HTTPStatus.CONFLICT
         self._error(status, exc.key, params=exc.params)
@@ -473,6 +474,40 @@ class PrintHandler(BaseHTTPRequestHandler):
             self._error(403, "error.request_rejected")
             return
         path = urlsplit(self.path).path
+        if path == "/templates/assets":
+            if self.server.template_store is None:
+                self._template_store_unavailable()
+                return
+            length = self._content_length()
+            if length is None:
+                self._error(HTTPStatus.LENGTH_REQUIRED, "error.content_length")
+                return
+            if length > MAX_IMAGE_BYTES:
+                self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "error.image_too_large")
+                return
+            if length < 1:
+                self._error(HTTPStatus.BAD_REQUEST, "error.image_invalid")
+                return
+            if not self.server.upload_lock.acquire(blocking=False):
+                self._error(HTTPStatus.TOO_MANY_REQUESTS, "error.concurrent_job")
+                return
+            try:
+                contents = self.rfile.read(length)
+                if len(contents) != length:
+                    self._error(HTTPStatus.BAD_REQUEST, "error.incomplete_upload")
+                    return
+                try:
+                    asset = self.server.template_store.upload_asset(token, contents)
+                except LocalizedValueError as exc:
+                    self._error(HTTPStatus.BAD_REQUEST, exc.key, params=exc.params)
+                    return
+                except OSError as exc:
+                    self._template_store_unavailable(exc)
+                    return
+                self._json(HTTPStatus.CREATED, asset)
+            finally:
+                self.server.upload_lock.release()
+            return
         if path == "/templates":
             if self.server.template_store is None:
                 self._template_store_unavailable()
@@ -482,7 +517,7 @@ class PrintHandler(BaseHTTPRequestHandler):
                 self._error(400, "error.template_invalid")
                 return
             try:
-                template = self.server.template_store.create(data)
+                template = self.server.template_store.create(data, owner=token)
             except LocalizedValueError as exc:
                 self._template_error(exc)
                 return
@@ -496,7 +531,7 @@ class PrintHandler(BaseHTTPRequestHandler):
                 self._error(HTTPStatus.TOO_MANY_REQUESTS, "error.concurrent_job")
                 return
             try:
-                self._create_label_preview()
+                self._create_label_preview(token)
             finally:
                 self.server.upload_lock.release()
             return
@@ -702,7 +737,7 @@ class PrintHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.BAD_REQUEST, "error.template_invalid")
             return
         try:
-            template = self.server.template_store.update(pieces[1], data)
+            template = self.server.template_store.update(pieces[1], data, owner=token)
         except LocalizedValueError as exc:
             self._template_error(exc)
             return
@@ -788,7 +823,12 @@ class PrintHandler(BaseHTTPRequestHandler):
                 elif set(data) != {"elements"}:
                     self._error(400, "error.layout_invalid", params={"max": 20})
                     return
-                image, zpl = render_label(elements, profile)
+                asset_loader = None
+                if self.server.template_store is not None:
+                    asset_loader = lambda asset_id, digest, image_format: self.server.template_store.get_asset(
+                        asset_id, digest, image_format, owner=token,
+                    )
+                image, zpl = render_label(elements, profile, asset_loader)
                 job = self.server.job_store.create(
                     token,
                     profile,
@@ -825,7 +865,7 @@ class PrintHandler(BaseHTTPRequestHandler):
         finally:
             self.server.upload_lock.release()
 
-    def _create_label_preview(self) -> None:
+    def _create_label_preview(self, token: str) -> None:
         data = self._json_body(MAX_TEMPLATE_BYTES)
         if data is None or set(data) != {"media_id", "elements"}:
             self._error(HTTPStatus.BAD_REQUEST, "error.layout_invalid", params={"max": 20})
@@ -851,7 +891,12 @@ class PrintHandler(BaseHTTPRequestHandler):
             height_dots=media.height_mm * dots_per_mm,
         )
         try:
-            image, _ = render_label(data.get("elements"), profile)
+            asset_loader = None
+            if self.server.template_store is not None:
+                asset_loader = lambda asset_id, digest, image_format: self.server.template_store.get_asset(
+                    asset_id, digest, image_format, owner=token,
+                )
+            image, _ = render_label(data.get("elements"), profile, asset_loader)
             self._send(HTTPStatus.OK, preview_bytes(image), "image/png")
         except LocalizedValueError as exc:
             self._error(HTTPStatus.BAD_REQUEST, exc.key, params=exc.params)

@@ -92,6 +92,12 @@ def _template_payload(name="Synthetic layout", media_id="40x25"):
     }
 
 
+def _png_bytes():
+    output = io.BytesIO()
+    Image.new("RGBA", (4, 2), (0, 0, 0, 255)).save(output, format="PNG")
+    return output.getvalue()
+
+
 def test_template_library_api_requires_csrf_and_supports_crud(tmp_path):
     with _running_server(tmp_path) as server:
         headers = _session_headers(server)
@@ -142,6 +148,129 @@ def test_template_library_api_requires_csrf_and_supports_crud(tmp_path):
         status, body, _ = _http_request(server, "DELETE", f"/templates/{created['id']}", headers=headers)
         assert status == 200
         assert json.loads(body) == {"deleted": True}
+
+
+def test_image_asset_upload_is_csrf_protected_and_session_owned(tmp_path):
+    with _running_server(tmp_path) as server:
+        contents = _png_bytes()
+        status, body, _ = _http_request(
+            server, "POST", "/templates/assets", contents,
+            {"Content-Type": "image/svg+xml"},
+        )
+        assert status == 403
+
+        headers = _session_headers(server)
+        status, body, response_headers = _http_request(
+            server, "POST", "/templates/assets", contents,
+            {**headers, "Content-Type": "image/svg+xml"},
+        )
+        assert status == 201
+        assert response_headers["Cache-Control"] == "no-store"
+        asset = json.loads(body)
+        assert asset["asset_format"] == "png"
+        assert asset["width"] == 4
+        assert asset["height"] == 2
+
+        payload = _template_payload("Image template")
+        payload["elements"] = [{
+            "type": "image",
+            "value": "synthetic-logo.png",
+            "x_mm": 4,
+            "y_mm": 4,
+            "width_mm": 24,
+            "height_mm": 10,
+            "asset_id": asset["asset_id"],
+            "asset_sha256": asset["asset_sha256"],
+            "asset_format": asset["asset_format"],
+        }]
+        other_session = _session_headers(server)
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(payload).encode(),
+            {**other_session, "Content-Type": "application/json"},
+        )
+        assert status == 400
+        assert json.loads(body)["error_code"] == "error.template_invalid"
+        permanent_path = server.template_store.root / "assets" / f"{asset['asset_id']}.png"
+        assert not permanent_path.exists()
+
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(payload).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        saved = json.loads(body)
+        assert saved["elements"][0]["asset_sha256"] == asset["asset_sha256"]
+        assert permanent_path.read_bytes() == contents
+        assert _http_request(server, "GET", f"/templates/assets/{asset['asset_id']}", headers=headers)[0] == 404
+
+
+def test_image_asset_upload_rejects_non_image_bytes_without_staging(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        status, body, _ = _http_request(
+            server, "POST", "/templates/assets", b"not an image",
+            {**headers, "Content-Type": "image/png"},
+        )
+
+        assert status == 400
+        assert json.loads(body)["error_code"] == "error.image_invalid"
+        assert list((server.template_store.root / "assets" / "staged").iterdir()) == []
+
+
+def test_image_asset_flows_through_preview_template_and_prepared_zpl(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        printer = _save_printer(server, headers, "Synthetic receiver", 19010, "40x25", 203)
+        contents = _png_bytes()
+        status, body, _ = _http_request(
+            server, "POST", "/templates/assets", contents,
+            {**headers, "Content-Type": "application/octet-stream"},
+        )
+        assert status == 201
+        asset = json.loads(body)
+        payload = _template_payload("Image pipeline")
+        payload["elements"] = [{
+            "type": "image",
+            "value": "synthetic.png",
+            "x_mm": 2,
+            "y_mm": 2,
+            "width_mm": 20,
+            "height_mm": 10,
+            "asset_id": asset["asset_id"],
+            "asset_sha256": asset["asset_sha256"],
+            "asset_format": asset["asset_format"],
+        }]
+        preview_request = {"media_id": "40x25", "elements": payload["elements"]}
+        initial_job_count = len(server.job_store.jobs)
+        status, preview_png, preview_headers = _http_request(
+            server, "POST", "/labels/preview", json.dumps(preview_request).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        assert preview_headers["Content-Type"] == "image/png"
+        assert len(server.job_store.jobs) == initial_job_count
+        with Image.open(io.BytesIO(preview_png)) as preview:
+            preview.load()
+            assert preview.getbbox() is not None
+
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(payload).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        template = json.loads(body)
+        status, job = _prepare_label(
+            server, headers, printer["revision"],
+            {"template_id": template["id"], "template_revision": app_module.template_content_revision(template)},
+        )
+        assert status == 201
+        stored_job = server.job_store.jobs[job["id"]]
+        assert (stored_job.directory / "print.zpl").read_bytes().startswith(b"^XA\n^PW320\n^LL200")
+        status, prepared_preview, _ = _http_request(
+            server, "GET", f"/jobs/{job['id']}/preview/1", headers=headers,
+        )
+        assert status == 200
+        assert prepared_preview == preview_png
 
 
 def test_template_api_rejects_empty_models_and_keeps_legacy_drafts_non_printable(tmp_path):
