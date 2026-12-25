@@ -26,6 +26,24 @@
 
 Для журналу сервісу виконайте docker compose logs -f. Для зупинки — docker compose down. Оновлення після отримання нових файлів — git pull та docker compose up --build -d.
 
+## Ярлик для робочого столу (Linux)
+
+Після запуску через Docker Compose можна встановити ярлик у меню застосунків, щоб відкривати Zebra Print одним кліком у окремому вікні браузера:
+
+    bash scripts/install-desktop.sh
+
+Обидва режими потребують Bash, `curl`, `zenity` і Chromium або Chrome з підтримкою `--app`. Звичайне встановлення додатково потребує Docker Engine із Compose plugin. Скрипт запустить `docker compose up --build -d`, перевірить маркер готовності сервісу та запише `zebra-print.desktop` і піктограму в `~/.local/share`. Ярлик перевіряє `http://127.0.0.1:8765/healthz` і відкриває доступний Chromium або Chrome через `--app=http://127.0.0.1:8765`.
+
+Якщо сервіс вже запущено, встановіть лише ярлик:
+
+    bash scripts/install-desktop.sh --launcher-only
+
+Видалити лише файли ярлика (контейнер і том залишити без змін):
+
+    bash scripts/install-desktop.sh --remove
+
+Якщо ярлик не відкриває вікно, перевірте, чи сервіс працює і чи порт 8765 вільний, або відкрийте `http://127.0.0.1:8765` вручну.
+
 Налаштування зберігаються в томі `zebra-print-data`. Після збереження профілю принтера можете створити резервну копію файла налаштувань:
 
     docker run --rm \

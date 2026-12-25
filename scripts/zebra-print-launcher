@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_URL="http://127.0.0.1:8765"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HEALTH_CHECK="$SCRIPT_DIR/zebra-print-health-check"
+
+if [[ ! -x "$HEALTH_CHECK" ]] || ! "$HEALTH_CHECK" 10 >/dev/null 2>&1; then
+    zenity --error --title="Zebra Print" \
+        --text="Сервіс Zebra Print не доступний або відповідь на $APP_URL не пройшла перевірку. Запустіть контейнер командою docker compose up --build -d та перевірте порт 8765." \
+        2>/dev/null || true
+    exit 1
+fi
+
+browser=""
+for candidate in chromium chromium-browser google-chrome-stable google-chrome chrome; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        browser="$candidate"
+        break
+    fi
+done
+
+if [[ -z "$browser" ]]; then
+    zenity --error --title="Zebra Print" \
+        --text="Не знайдено Chromium або Chrome з режимом --app. Встановіть браузер і спробуйте знову." \
+        2>/dev/null || true
+    exit 1
+fi
+
+exec "$browser" --app="$APP_URL" "$@"

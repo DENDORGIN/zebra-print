@@ -283,6 +283,9 @@ class PrintHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.BAD_REQUEST, "error.host_not_allowed")
             return
         path = urlsplit(self.path).path
+        if path == "/healthz":
+            self._json(200, {"service": "Zebra Print", "ready": True})
+            return
         if path == "/static/app.css":
             self._send(200, _read_static("app.css"), "text/css; charset=utf-8")
             return

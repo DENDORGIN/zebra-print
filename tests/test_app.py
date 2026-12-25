@@ -318,6 +318,28 @@ def test_batch_creation_is_idempotent_only_for_same_session_and_items(tmp_path):
         assert conflict["error_code"] == "error.batch_id_conflict"
 
 
+def test_healthz_returns_service_marker_without_cookie_or_printer_data(tmp_path):
+    with _running_server(tmp_path) as server:
+        status, body, headers = _http_request(server, "GET", "/healthz")
+        assert status == 200
+        assert "set-cookie" not in {name.lower() for name in headers}
+        payload = json.loads(body)
+        assert payload == {"service": "Zebra Print", "ready": True}
+
+
+def test_healthz_rejects_disallowed_host(tmp_path):
+    server = LocalPrintServer(("127.0.0.1", 0), tmp_path / "settings.json", tmp_path / "jobs")
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    try:
+        status, _, _ = _http_request(server, "GET", "/healthz", headers={"Host": "attacker.example"})
+        assert status == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        serving.join(timeout=2)
+
+
 def test_rejects_bad_host_and_cross_origin_mutation(tmp_path):
     server = LocalPrintServer(("127.0.0.1", 0), tmp_path / "settings.json", tmp_path / "jobs")
     serving = threading.Thread(target=server.serve_forever, daemon=True)

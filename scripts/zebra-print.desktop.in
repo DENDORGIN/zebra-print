@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Zebra Print
+GenericName=Друк етикеток Zebra
+Comment=Локальний графічний інтерфейс для підготовки PDF етикеток та надсилання ZPL на мережевий принтер Zebra
+Exec=__LAUNCHER__
+Icon=zebra-print
+Type=Application
+Categories=Office;Printing;
+Terminal=false
+StartupNotify=true
