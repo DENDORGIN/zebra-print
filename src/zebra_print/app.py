@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from zebra_print.jobs import MAX_UPLOAD_BYTES, JobStore, PrintJob
+from zebra_print.jobs import MAX_UPLOAD_BYTES, JobStore, PrintBatch, PrintJob
 from zebra_print.i18n import (
     SUPPORTED_LANGUAGES,
     LocalizedOverflowError,
@@ -230,6 +230,45 @@ class PrintHandler(BaseHTTPRequestHandler):
                 )
             return payload
 
+    def _batch_payload(self, batch: PrintBatch) -> dict[str, object]:
+        store = self.server.job_store
+        with store.lock:
+            current = next(
+                (index for index, item in enumerate(batch.items)
+                 if item.sent + item.skipped < item.copies),
+                len(batch.items),
+            )
+            items = []
+            for index, item in enumerate(batch.items):
+                complete = item.sent + item.skipped >= item.copies
+                item_state = (
+                    "unknown" if item.unknown else
+                    "sent" if complete and not item.skipped else
+                    "skipped" if complete else
+                    "sending" if batch.state == "sending" and index == current else
+                    "queued"
+                )
+                items.append({
+                    "job_id": item.job_id,
+                    "type": item.file_type,
+                    "pages": item.page_count,
+                    "copies": item.copies,
+                    "sent": item.sent,
+                    "skipped": item.skipped,
+                    "unknown": item.unknown,
+                    "state": item_state,
+                })
+            return {
+                "id": batch.identifier,
+                "state": batch.state,
+                "attempt": batch.attempt,
+                "items": items,
+                "total_copies": sum(item.copies for item in batch.items),
+                "sent_copies": sum(item.sent for item in batch.items),
+                "skipped_copies": sum(item.skipped for item in batch.items),
+                "unknown_copies": sum(item.unknown for item in batch.items),
+            }
+
     def _profile_changed(self) -> None:
         profile, revision = self.server.profile_snapshot()
         self._error(
@@ -324,6 +363,14 @@ class PrintHandler(BaseHTTPRequestHandler):
             else:
                 self._error(404, "error.job_not_found")
             return
+        if len(pieces) == 2 and pieces[0] == "batches":
+            token, _, _ = self._session()
+            batch = self.server.job_store.get_batch(pieces[1], token or "")
+            if batch:
+                self._json(200, self._batch_payload(batch))
+            else:
+                self._error(404, "error.batch_not_found")
+            return
         self._error(404, "error.page_not_found")
 
     def do_POST(self) -> None:
@@ -371,7 +418,110 @@ class PrintHandler(BaseHTTPRequestHandler):
         if path == "/jobs":
             self._create_job(token)
             return
+        if path == "/batches":
+            data = self._json_body()
+            raw_items = data.get("items") if data is not None else None
+            if not isinstance(raw_items, list):
+                self._error(400, "error.batch_invalid")
+                return
+            try:
+                items = []
+                for item in raw_items:
+                    if not isinstance(item, dict) or not isinstance(item.get("job_id"), str):
+                        raise LocalizedValueError("error.batch_invalid")
+                    copies = item.get("copies", 1)
+                    items.append((item["job_id"], copies))
+                batch = self.server.job_store.create_batch(
+                    token, items, self.server.matches_profile, identifier=data.get("id")
+                )
+            except LocalizedValueError as exc:
+                if exc.key == "error.profile_changed":
+                    self._profile_changed()
+                    return
+                status = (
+                    404 if exc.key == "error.job_not_found"
+                    else 409 if exc.key in {"error.batch_job_reserved", "error.batch_id_conflict"}
+                    else 400
+                )
+                self._error(status, exc.key, params=exc.params)
+                return
+            self._json(201, self._batch_payload(batch))
+            return
         pieces = path.strip("/").split("/")
+        if len(pieces) == 3 and pieces[0] == "batches":
+            data = self._json_body()
+            if data is None:
+                self._error(400, "error.batch_invalid")
+                return
+            batch = self.server.job_store.get_batch(pieces[1], token)
+            if not batch:
+                self._error(404, "error.batch_not_found", state="expired")
+                return
+            action = pieces[2]
+            if action == "discard":
+                if not self.server.job_store.discard_batch(batch):
+                    self._error(409, "error.printer_busy", state=batch.state)
+                    return
+                self._json(200, {"ok": True})
+                return
+            if action == "replace":
+                raw_items = data.get("items")
+                if not isinstance(raw_items, list):
+                    self._error(400, "error.batch_invalid")
+                    return
+                try:
+                    replacements = []
+                    for item in raw_items:
+                        if (
+                            not isinstance(item, dict)
+                            or type(item.get("index")) is not int
+                            or not isinstance(item.get("job_id"), str)
+                        ):
+                            raise ValueError
+                        replacements.append((item["index"], item["job_id"]))
+                except (KeyError, ValueError):
+                    self._error(400, "error.batch_invalid")
+                    return
+                state = self.server.job_store.replace_batch_jobs(
+                    batch, replacements, token, self.server.matches_profile
+                )
+                if state == "ready":
+                    self._json(200, self._batch_payload(batch))
+                elif state == "profile_changed":
+                    self._profile_changed()
+                elif state == "expired":
+                    self._error(404, "error.job_expired", state=state)
+                else:
+                    self._error(400 if state == "invalid" else 409, "error.batch_invalid", state=state)
+                return
+            if action == "start":
+                attempt = data.get("attempt")
+                skip_unknown = data.get("skip_unknown", False)
+                if type(skip_unknown) is not bool:
+                    self._error(400, "error.batch_invalid")
+                    return
+                state = self.server.job_store.start_batch(
+                    batch, attempt, self.server.matches_profile, skip_unknown=skip_unknown
+                )
+                if state == "profile_changed":
+                    self._profile_changed()
+                    return
+                status_and_key = {
+                    "connection_failed": (503, "error.connection_failed"),
+                    "printer_busy": (503, "error.printer_busy"),
+                    "unknown": (503, "error.send_unknown"),
+                    "preparation_failed": (422, "error.preparation_failed"),
+                    "expired": (404, "error.batch_not_found"),
+                    "invalid": (400, "error.batch_attempt_invalid"),
+                }
+                if state in status_and_key:
+                    status, key = status_and_key[state]
+                    self._error(status, key, state=state, fields={"batch": self._batch_payload(batch)})
+                else:
+                    self._json(200, self._batch_payload(batch))
+                return
+            self._error(404, "error.page_not_found")
+            return
         if len(pieces) == 3 and pieces[0] == "jobs" and pieces[2] in {"print", "discard"}:
             if self._json_body() is None:
                 self._error(400, "error.print_confirmation_invalid")
@@ -381,19 +531,25 @@ class PrintHandler(BaseHTTPRequestHandler):
                 self._error(404, "error.job_expired", state="expired")
                 return
             if pieces[2] == "discard":
-                self.server.job_store.discard(job)
+                if not self.server.job_store.discard(job):
+                    self._error(409, "error.batch_job_reserved", state="batch_reserved")
+                    return
                 self._json(200, {"ok": True})
                 return
             state = self.server.job_store.print_job(job, self.server.matches_profile)
             if state == "profile_changed":
                 self._profile_changed()
                 return
-            status = {"sent": 200, "sending": 200, "preparation_failed": 422, "expired": 404}.get(state, 503)
+            status = {
+                "sent": 200, "sending": 200, "batch_reserved": 409,
+                "preparation_failed": 422, "expired": 404,
+            }.get(state, 503)
             error_keys = {
                 "preparation_failed": "error.preparation_failed",
                 "expired": "error.job_expired",
                 "connection_failed": "error.connection_failed",
                 "printer_busy": "error.printer_busy",
+                "batch_reserved": "error.batch_job_reserved",
                 "unknown": "error.send_unknown",
             }
             if state in error_keys:

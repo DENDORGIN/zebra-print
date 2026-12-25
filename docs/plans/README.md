@@ -5,7 +5,7 @@
 | [Графічний друк PDF і ZPL на Zebra](03-implemented/2026-12-24-zebra-print-mvp.md) | IMPLEMENTED |
 | [Модальні підтвердження у вебінтерфейсі](03-implemented/2026-12-24-custom-confirmation-dialogs.md) | IMPLEMENTED |
 | [Шість мов вебінтерфейсу](03-implemented/2026-12-24-web-localization.md) | IMPLEMENTED |
-| [Черга друку PDF і ZPL](01-pending/2026-12-24-mixed-print-queue.md) | DRAFT |
+| [Черга друку PDF і ZPL](03-implemented/2026-12-24-mixed-print-queue.md) | IMPLEMENTED |
 | [Ярлик Zebra Print для Linux](01-pending/2026-12-24-linux-desktop-launcher.md) | READY |
 | [Розміри носія та редактор етикеток](01-pending/2026-12-24-media-profiles-and-label-editor.md) | DRAFT |
 

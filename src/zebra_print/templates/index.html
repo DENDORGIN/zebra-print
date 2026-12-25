@@ -35,11 +35,13 @@
         <label id="drop-zone" class="drop-zone" for="label-file">
           <span class="upload-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M4.5 15.5v3A1.5 1.5 0 006 20h12a1.5 1.5 0 001.5-1.5v-3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
           <strong data-i18n="file.choose">__I18N_file.choose__</strong><span class="drop-subtitle" data-i18n="file.drop">__I18N_file.drop__</span><span class="file-types">PDF · ZPL</span>
-          <input id="label-file" type="file" accept=".pdf,.PDF,.zpl,.ZPL,application/pdf">
+          <input id="label-file" type="file" accept=".pdf,.PDF,.zpl,.ZPL,application/pdf" multiple>
         </label>
-        <div id="file-card" class="file-card" hidden><div class="file-type" id="file-type">PDF</div><div class="file-details"><strong id="file-name"></strong><span id="file-size"></span></div><button id="remove-file" class="icon-button" type="button" aria-label="__I18N_file.remove__" data-i18n-aria-label="file.remove">×</button></div>
+        <div id="file-card" class="file-card" hidden><div class="file-type" id="file-type">PDF</div><div class="file-details"><strong id="file-name"></strong><span id="file-size"></span></div><label class="copy-control" for="copy-count" data-i18n="queue.copies">__I18N_queue.copies__</label><input id="copy-count" class="copy-input" type="number" min="1" max="10" step="1" value="1" aria-label="__I18N_queue.copies__" data-i18n-aria-label="queue.copies"><button id="remove-file" class="icon-button" type="button" aria-label="__I18N_file.remove__" data-i18n-aria-label="file.remove">×</button></div>
+        <p id="queue-summary" class="queue-summary" hidden aria-live="polite"></p>
+        <ol id="queue-items" class="queue-items" aria-label="__I18N_queue.list__" data-i18n-aria-label="queue.list"></ol>
         <section id="preview-section" class="preview-section" hidden><div class="preview-heading"><h3 data-i18n="file.prepared">__I18N_file.prepared__</h3><span id="page-count"></span></div><p id="job-printer" class="job-printer"></p><div id="preview-pages" class="preview-pages"></div></section>
-        <div class="print-actions"><button id="print-button" class="primary-button" type="button" disabled><span data-i18n="file.prepare">__I18N_file.prepare__</span><span aria-hidden="true">→</span></button><p id="status" class="status" role="status" aria-live="polite"></p></div>
+        <div class="print-actions"><button id="print-button" class="primary-button" type="button" disabled><span data-i18n="file.prepare">__I18N_file.prepare__</span><span aria-hidden="true">→</span></button><button id="skip-unknown" class="secondary-button skip-unknown" type="button" hidden data-i18n="queue.skip_unknown">__I18N_queue.skip_unknown__</button><p id="status" class="status" role="status" aria-live="polite"></p></div>
       </section>
       <aside class="panel printer-panel" aria-labelledby="printer-heading">
         <div class="panel-heading"><div class="step-number">02</div><div><h2 id="printer-heading" data-i18n="printer.heading">__I18N_printer.heading__</h2><p data-i18n="printer.subtitle">__I18N_printer.subtitle__</p></div></div>

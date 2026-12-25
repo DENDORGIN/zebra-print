@@ -6,11 +6,14 @@ import json
 import re
 import socket
 import threading
+import time
 from contextlib import contextmanager
 
 from zebra_print import app as app_module
 from zebra_print.app import LocalPrintServer
 from zebra_print.i18n import LocalizedValueError
+from zebra_print.jobs import JOB_TTL
+from zebra_print.transport import ConnectionFailed
 
 
 def _http_request(server, method, path, body=b"", headers=None):
@@ -65,6 +68,25 @@ def _upload(server, headers, revision, payload=b"^XA^XZ"):
 def _job_action(server, headers, job_id, action="print"):
     status, body, _ = _http_request(
         server, "POST", f"/jobs/{job_id}/{action}", b"{}",
+        {**headers, "Content-Type": "application/json"},
+    )
+    return status, json.loads(body)
+
+
+def _create_batch(server, headers, items, batch_id=None):
+    payload = {"items": items}
+    if batch_id is not None:
+        payload["id"] = batch_id
+    status, body, _ = _http_request(
+        server, "POST", "/batches", json.dumps(payload).encode(),
+        {**headers, "Content-Type": "application/json"},
+    )
+    return status, json.loads(body)
+
+
+def _batch_action(server, headers, batch_id, action, data=None):
+    status, body, _ = _http_request(
+        server, "POST", f"/batches/{batch_id}/{action}", json.dumps(data or {}).encode(),
         {**headers, "Content-Type": "application/json"},
     )
     return status, json.loads(body)
@@ -136,6 +158,164 @@ def test_http_session_settings_and_zpl_print(tmp_path):
         server.shutdown()
         server.server_close()
         serving.join(timeout=2)
+
+
+def test_batch_routes_are_session_owned_and_reserve_prepared_jobs(tmp_path):
+    with _running_server(tmp_path) as server:
+        owner, other = _session_headers(server), _session_headers(server)
+        printer = _save_printer(server, owner, "Fixture", 9100)
+        first_status, first = _upload(server, owner, printer["revision"], b"^XA^FDone^FS^XZ")
+        second_status, second = _upload(server, owner, printer["revision"], b"^XA^FDtwo^FS^XZ")
+        assert first_status == second_status == 201
+
+        status, batch = _create_batch(server, owner, [
+            {"job_id": first["id"], "copies": 2},
+            {"job_id": second["id"]},
+        ])
+        assert status == 201
+        assert [item["copies"] for item in batch["items"]] == [2, 1]
+        assert [item["sent"] for item in batch["items"]] == [0, 0]
+        assert _http_request(server, "GET", f"/batches/{batch['id']}", headers=owner)[0] == 200
+        assert _http_request(server, "GET", f"/batches/{batch['id']}", headers=other)[0] == 404
+        reserved_status, reserved = _job_action(server, owner, first["id"])
+        assert reserved_status == 409
+        assert reserved["error_code"] == "error.batch_job_reserved"
+        assert _batch_action(server, other, batch["id"], "discard")[0] == 404
+
+        assert _batch_action(server, owner, batch["id"], "discard")[0] == 200
+        assert _http_request(server, "GET", f"/jobs/{first['id']}")[0] == 404
+        assert _http_request(server, "GET", f"/jobs/{second['id']}")[0] == 404
+
+
+def test_batch_http_validates_position_count_copies_ownership_and_revision(tmp_path):
+    with _running_server(tmp_path) as server:
+        owner, other = _session_headers(server), _session_headers(server)
+        printer = _save_printer(server, owner, "Fixture", 9100)
+        job_ids = []
+        for index in range(11):
+            status, job = _upload(server, owner, printer["revision"], f"^XA^FD{index}^FS^XZ".encode())
+            assert status == 201
+            job_ids.append(job["id"])
+
+        assert _create_batch(server, owner, [])[0] == 400
+        assert _create_batch(server, owner, [{"job_id": job_id} for job_id in job_ids])[0] == 400
+        assert _create_batch(server, owner, [{"job_id": job_ids[0]}, {"job_id": job_ids[0]}])[0] == 400
+        for copies in (0, -1, 1.5, 11, True):
+            status, error = _create_batch(server, owner, [{"job_id": job_ids[10], "copies": copies}])
+            assert status == 400
+            assert error["error_code"] == "error.batch_invalid"
+
+        foreign_status, foreign = _upload(server, other, printer["revision"])
+        assert foreign_status == 201
+        assert _create_batch(server, owner, [{"job_id": foreign["id"]}])[0] == 404
+
+        status, batch = _create_batch(server, owner, [
+            {"job_id": job_id, "copies": (index % 10) + 1}
+            for index, job_id in enumerate(job_ids[:10])
+        ])
+        assert status == 201
+        assert len(batch["items"]) == 10
+        assert [item["copies"] for item in batch["items"]] == list(range(1, 11))
+        assert _batch_action(server, owner, batch["id"], "discard")[0] == 200
+
+        changed_printer = _save_printer(server, owner, "Changed fixture", 9100)
+        assert changed_printer["revision"] != printer["revision"]
+        status, stale = _create_batch(server, owner, [{"job_id": job_ids[10]}])
+        assert status == 409
+        assert stale["error_code"] == "error.profile_changed"
+
+
+def test_batch_start_repeats_are_idempotent_and_status_is_pollable(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr("zebra_print.jobs.send_payload", lambda payload, _profile: sent.append(payload))
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        printer = _save_printer(server, headers, "Fixture", 9100)
+        status, job = _upload(server, headers, printer["revision"], b"^XA^XZ")
+        assert status == 201
+        status, batch = _create_batch(server, headers, [{"job_id": job["id"], "copies": 2}])
+        assert status == 201
+
+        status, result = _batch_action(server, headers, batch["id"], "start", {"attempt": 1})
+        assert status == 200
+        assert result["state"] == "sent"
+        assert result["items"][0]["sent"] == 2
+        status, repeated = _batch_action(server, headers, batch["id"], "start", {"attempt": 1})
+        assert status == 200
+        assert repeated["state"] == "sent"
+        assert sent == [b"^XA^XZ", b"^XA^XZ"]
+
+
+def test_expired_job_batch_start_preserves_progress_for_replacement(tmp_path, monkeypatch):
+    calls = 0
+    transferred = []
+    original = b"^XA^FDoriginal^FS^XZ"
+    replacement_payload = b"^XA^FDreplacement^FS^XZ"
+
+    def fail_second_connection(payload, _profile):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise ConnectionFailed
+        transferred.append(payload)
+
+    monkeypatch.setattr("zebra_print.jobs.send_payload", fail_second_connection)
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        printer = _save_printer(server, headers, "Fixture", 9100)
+        status, job = _upload(server, headers, printer["revision"], original)
+        assert status == 201
+        status, batch = _create_batch(server, headers, [{"job_id": job["id"], "copies": 2}])
+        assert status == 201
+
+        status, failed = _batch_action(server, headers, batch["id"], "start", {"attempt": 1})
+        assert status == 503
+        assert failed["batch"]["sent_copies"] == 1
+        assert failed["batch"]["items"][0]["sent"] == 1
+
+        server.job_store.jobs[job["id"]].created = time.monotonic() - JOB_TTL - 1
+        status, expired = _batch_action(server, headers, batch["id"], "start", {"attempt": 2})
+        assert status == 404
+        assert expired["state"] == "expired"
+        assert expired["batch"]["id"] == batch["id"]
+        assert expired["batch"]["sent_copies"] == 1
+        assert expired["batch"]["items"][0]["sent"] == 1
+
+        status, fresh = _upload(server, headers, printer["revision"], replacement_payload)
+        assert status == 201
+        status, replaced = _batch_action(server, headers, batch["id"], "replace", {
+            "items": [{"index": 0, "job_id": fresh["id"]}],
+        })
+        assert status == 200
+        assert replaced["sent_copies"] == 1
+        assert replaced["items"][0]["sent"] == 1
+
+        status, resumed = _batch_action(server, headers, batch["id"], "start", {"attempt": 2})
+        assert status == 200
+        assert resumed["state"] == "sent"
+        assert resumed["sent_copies"] == 2
+        assert transferred == [original, replacement_payload]
+
+
+def test_batch_creation_is_idempotent_only_for_same_session_and_items(tmp_path):
+    with _running_server(tmp_path) as server:
+        owner, other = _session_headers(server), _session_headers(server)
+        printer = _save_printer(server, owner, "Fixture", 9100)
+        status, job = _upload(server, owner, printer["revision"])
+        assert status == 201
+        batch_id = "b7e5b3cf-5285-4e31-9483-e29d9a2c8091"
+        items = [{"job_id": job["id"], "copies": 2}]
+
+        status, created = _create_batch(server, owner, items, batch_id)
+        assert status == 201
+        status, repeated = _create_batch(server, owner, items, batch_id)
+        assert status == 201
+        assert repeated["id"] == created["id"] == batch_id
+        assert repeated["state"] == "ready"
+        assert _create_batch(server, other, items, batch_id)[0] == 409
+        status, conflict = _create_batch(server, owner, [{"job_id": job["id"], "copies": 3}], batch_id)
+        assert status == 409
+        assert conflict["error_code"] == "error.batch_id_conflict"
 
 
 def test_rejects_bad_host_and_cross_origin_mutation(tmp_path):

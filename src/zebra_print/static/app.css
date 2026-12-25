@@ -45,6 +45,20 @@ h1 { margin-bottom: 9px; font: 800 32px "Segoe UI", sans-serif; letter-spacing: 
 .drop-zone input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
 .drop-zone:focus-within { outline: 3px solid #2058d555; outline-offset: 3px; }
 .file-card { display: flex; align-items: center; gap: 11px; margin-top: 13px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.copy-control { display: grid; gap: 3px; flex: 0 0 auto; color: var(--muted); font-size: 9px; }
+.copy-input { width: 58px; min-height: 32px; padding: 0 5px; border: 1px solid #e0e4ea; border-radius: 5px; color: var(--ink); background: white; font-size: 11px; }
+.queue-summary { margin: 12px 0 0; color: var(--muted); font-size: 10px; line-height: 1.5; }
+.queue-items { display: grid; gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
+.queue-row { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 7px; }
+.queue-item-details { min-width: 0; display: grid; gap: 4px; }
+.queue-item-details strong { overflow-wrap: anywhere; font-size: 11px; }
+.queue-item-details span, .queue-state { color: var(--muted); font-size: 10px; }
+.queue-preview-button { width: fit-content; min-height: 28px; margin-top: 2px; padding: 4px 8px; font-size: 10px; }
+.queue-state { grid-column: 1 / -1; }
+.queue-controls { display: flex; align-items: center; gap: 4px; }
+.queue-controls .icon-button { width: 28px; height: 28px; }
+.queue-copies { width: 58px; min-height: 30px; padding: 0 5px; border: 1px solid #e0e4ea; border-radius: 5px; font-size: 11px; }
+.queue-row .copy-control { grid-column: 1 / -1; grid-template-columns: auto 58px; align-items: center; justify-content: start; }
 .file-type { width: 36px; height: 36px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 7px; color: var(--blue); background: var(--blue-soft); font-size: 9px; font-weight: 700; }
 .file-details { display: grid; gap: 2px; min-width: 0; flex: 1; }
 .file-details strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
@@ -59,6 +73,7 @@ h1 { margin-bottom: 9px; font: 800 32px "Segoe UI", sans-serif; letter-spacing: 
 .preview-pages { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 7px; }
 .preview-pages img { height: 124px; width: auto; max-width: 145px; object-fit: contain; border: 1px solid var(--line); border-radius: 5px; background: white; }
 .print-actions { margin-top: 18px; }
+.skip-unknown { width: 100%; margin-top: 9px; }
 .primary-button { width: 100%; min-height: 44px; display: flex; align-items: center; justify-content: space-between; padding: 0 15px; border: 0; border-radius: 7px; color: white; background: var(--blue); font-size: 12px; font-weight: 700; transition: background .15s; }
 .primary-button:hover:not(:disabled) { background: var(--blue-dark); }
 .primary-button:disabled { cursor: not-allowed; color: #9ba4b2; background: #e9ecf1; }
@@ -112,6 +127,12 @@ button:focus-visible { outline: 3px solid #2058d555; outline-offset: 2px; }
   .confirmation-actions button { width: 100%; }
   footer { gap: 10px; line-height: 1.45; }
   footer span:last-child { text-align: right; }
+}
+@media (max-width: 360px) {
+  .file-card { flex-wrap: wrap; gap: 8px; }
+  .file-details { flex-basis: calc(100% - 60px); }
+  .queue-row { grid-template-columns: minmax(0, 1fr); }
+  .queue-controls { justify-content: flex-start; }
 }
 @media (max-width: 480px) {
   .topbar { flex-wrap: wrap; padding: 10px 0; }

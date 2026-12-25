@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import socket
 import sys
 import threading
 import time
@@ -116,6 +117,256 @@ def test_distinct_jobs_do_not_send_to_the_same_printer_concurrently(tmp_path, mo
     assert second.state == "ready"
     assert store.print_job(second) == "sent"
     store.close()
+
+
+def test_batch_reuses_prepared_payload_in_order_over_separate_tcp_connections(tmp_path):
+    receiver = socket.socket()
+    receiver.bind(("127.0.0.1", 0))
+    receiver.listen()
+    receiver.settimeout(3)
+    received = []
+
+    def collect():
+        for _ in range(7):
+            connection, _ = receiver.accept()
+            with connection:
+                chunks = []
+                while chunk := connection.recv(4096):
+                    chunks.append(chunk)
+                received.append(b"".join(chunks))
+        receiver.close()
+
+    collecting = threading.Thread(target=collect)
+    collecting.start()
+    store = JobStore(tmp_path / "jobs")
+    profile = profile_from_data({"host": "127.0.0.1", "port": receiver.getsockname()[1], "dpi": 203})
+
+    def convert(_source, directory, _profile):
+        (directory / "page-001.zpl").write_bytes(b"page-1")
+        (directory / "page-002.zpl").write_bytes(b"page-2")
+        return 2
+
+    def convert_single(_source, directory, _profile):
+        (directory / "page-001.zpl").write_bytes(b"single-page")
+        return 1
+
+    single_page = store.create(
+        "owner", profile, "single.pdf", "pdf", b"synthetic", convert_single, profile_revision="revision",
+    )
+    pdf = store.create("owner", profile, "pages.pdf", "pdf", b"synthetic", convert, profile_revision="revision")
+    zpl_bytes = b"^XA\r\nsynthetic trusted bytes\x00\r\n^XZ"
+    zpl = store.create("owner", profile, "trusted.zpl", "zpl", zpl_bytes, None, profile_revision="revision")
+    batch = store.create_batch(
+        "owner", [(single_page.identifier, 3), (pdf.identifier, 2), (zpl.identifier, 2)],
+        lambda job: job.profile_revision == "revision",
+    )
+
+    try:
+        assert store.start_batch(batch, 1, lambda job: job.profile_revision == "revision") == "sent"
+        collecting.join(timeout=3)
+        assert received == [b"single-page"] * 3 + [b"page-1page-2"] * 2 + [zpl_bytes] * 2
+        assert [item.sent for item in batch.items] == [3, 2, 2]
+        assert store.start_batch(batch, 1) == "sent"
+    finally:
+        store.close()
+
+
+def test_batch_attempts_resume_only_after_explicit_new_attempt(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "jobs")
+    profile = profile_from_data({"host": "127.0.0.1", "dpi": 203})
+    job = store.create("owner", profile, "sample.zpl", "zpl", b"same payload", None)
+    batch = store.create_batch("owner", [(job.identifier, 3)])
+    sends = []
+
+    def fail_first(payload, _profile):
+        sends.append(payload)
+        if len(sends) == 1:
+            raise ConnectionFailed
+
+    monkeypatch.setattr("zebra_print.jobs.send_payload", fail_first)
+    try:
+        assert store.start_batch(batch, 1) == "connection_failed"
+        assert store.start_batch(batch, 1) == "connection_failed"
+        assert batch.items[0].sent == 0
+        assert store.start_batch(batch, 2) == "sent"
+        assert batch.items[0].sent == 3
+        assert sends == [b"same payload"] * 4
+    finally:
+        store.close()
+
+
+def test_batch_unknown_copy_requires_explicit_skip_and_preserves_progress(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "jobs")
+    profile = profile_from_data({"host": "127.0.0.1", "dpi": 203})
+    job = store.create("owner", profile, "sample.zpl", "zpl", b"same payload", None)
+    batch = store.create_batch("owner", [(job.identifier, 3)])
+    sends = []
+
+    def unknown_first(payload, _profile):
+        sends.append(payload)
+        if len(sends) == 1:
+            raise SendOutcomeUnknown
+
+    monkeypatch.setattr("zebra_print.jobs.send_payload", unknown_first)
+    try:
+        assert store.start_batch(batch, 1) == "unknown"
+        assert batch.items[0].unknown is True
+        assert batch.items[0].sent == 0
+        assert store.start_batch(batch, 2, skip_unknown=True) == "sent"
+        assert batch.items[0].sent == 2
+        assert batch.items[0].skipped == 1
+        assert sends == [b"same payload"] * 3
+    finally:
+        store.close()
+
+
+def test_batch_profile_replacement_preserves_progress_and_retires_completed_jobs(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "jobs")
+    profile = profile_from_data({"host": "127.0.0.1", "dpi": 203})
+    first = store.create("owner", profile, "first.zpl", "zpl", b"already transferred", None, profile_revision="old")
+    second = store.create("owner", profile, "second.zpl", "zpl", b"stale second", None, profile_revision="old")
+    third = store.create("owner", profile, "third.zpl", "zpl", b"stale third", None, profile_revision="old")
+    checks = 0
+
+    def old_revision_for_first_position(job):
+        nonlocal checks
+        checks += 1
+        return checks <= 4
+
+    batch = store.create_batch(
+        "owner", [(first.identifier, 1), (second.identifier, 1), (third.identifier, 1)],
+        old_revision_for_first_position,
+    )
+    sent = []
+    monkeypatch.setattr("zebra_print.jobs.send_payload", lambda payload, _profile: sent.append(payload))
+
+    assert store.start_batch(batch, 1, old_revision_for_first_position) == "profile_changed"
+    assert [item.sent for item in batch.items] == [1, 0, 0]
+    replacement = store.create("owner", profile, "replacement.zpl", "zpl", b"fresh second", None, profile_revision="new")
+    another_replacement = store.create("owner", profile, "another.zpl", "zpl", b"fresh third", None, profile_revision="new")
+
+    def current_revision(job):
+        return job.profile_revision == "new"
+
+    assert store.replace_batch_jobs(
+        batch,
+        [(1, replacement.identifier), (2, replacement.identifier)],
+        "owner",
+        current_revision,
+    ) == "invalid"
+    assert store.replace_batch_jobs(
+        batch,
+        [(1, replacement.identifier), (2, another_replacement.identifier)],
+        "owner",
+        current_revision,
+    ) == "ready"
+    assert [item.sent for item in batch.items] == [1, 0, 0]
+    assert store.get(first.identifier, "owner") is None
+    assert store.get(second.identifier, "owner") is None
+    assert store.get(third.identifier, "owner") is None
+    assert store.print_job(first) == "expired"
+
+    assert store.start_batch(batch, 2, current_revision) == "sent"
+    assert sent == [b"already transferred", b"fresh second", b"fresh third"]
+    assert [item.sent for item in batch.items] == [1, 1, 1]
+    store.close()
+
+
+def test_batch_unavailable_payload_can_be_reprepared_without_losing_progress(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "jobs")
+    profile = profile_from_data({"host": "127.0.0.1", "dpi": 203})
+    job = store.create("owner", profile, "missing.zpl", "zpl", b"missing", None, profile_revision="revision")
+    batch = store.create_batch("owner", [(job.identifier, 2)])
+    (job.directory / "print.zpl").unlink()
+    sent = []
+    monkeypatch.setattr("zebra_print.jobs.send_payload", lambda payload, _profile: sent.append(payload))
+
+    assert store.start_batch(batch, 1) == "preparation_failed"
+    replacement = store.create("owner", profile, "fresh.zpl", "zpl", b"fresh payload", None,
+                               profile_revision="revision")
+    assert store.replace_batch_jobs(batch, [(0, replacement.identifier)], "owner") == "ready"
+    assert store.start_batch(batch, 2) == "sent"
+    assert sent == [b"fresh payload", b"fresh payload"]
+    assert batch.items[0].sent == 2
+    store.close()
+
+
+def test_expired_batch_releases_all_prepared_files(tmp_path):
+    store = JobStore(tmp_path / "jobs")
+    profile = profile_from_data({"host": "127.0.0.1", "dpi": 203})
+    first = store.create("owner", profile, "first.zpl", "zpl", b"first", None)
+    second = store.create("owner", profile, "second.zpl", "zpl", b"second", None)
+    batch = store.create_batch("owner", [(first.identifier, 1), (second.identifier, 1)])
+    batch.created = time.monotonic() - JOB_TTL - 1
+
+    assert store.get_batch(batch.identifier, "owner") is None
+    assert store.get(first.identifier, "owner") is None
+    assert store.get(second.identifier, "owner") is None
+    assert not first.directory.exists()
+    assert not second.directory.exists()
+    store.close()
+
+
+def test_process_restart_discards_batch_and_does_not_replay_partial_progress(tmp_path, monkeypatch):
+    root = tmp_path / "jobs"
+    profile = profile_from_data({"host": "127.0.0.1", "dpi": 203})
+    store = JobStore(root)
+    job = store.create("owner", profile, "sample.zpl", "zpl", b"payload", None)
+    checks = 0
+
+    def revision_changes_after_first_copy(_job):
+        nonlocal checks
+        checks += 1
+        return checks <= 2
+
+    batch = store.create_batch("owner", [(job.identifier, 2)], revision_changes_after_first_copy)
+    sent = []
+    monkeypatch.setattr("zebra_print.jobs.send_payload", lambda payload, _profile: sent.append(payload))
+    assert store.start_batch(batch, 1, revision_changes_after_first_copy) == "profile_changed"
+    assert batch.items[0].sent == 1
+    store.close()
+    assert not job.directory.exists()
+
+    restarted = JobStore(root)
+    try:
+        assert restarted.get_batch(batch.identifier, "owner") is None
+        assert restarted.get(job.identifier, "owner") is None
+        assert restarted.start_batch(batch, 2) == "expired"
+        assert sent == [b"payload"]
+    finally:
+        restarted.close()
+
+
+def test_batch_reservation_serializes_single_print_and_duplicate_start(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "jobs")
+    profile = profile_from_data({"host": "127.0.0.1", "dpi": 203})
+    first = store.create("owner", profile, "first.zpl", "zpl", b"first", None)
+    second = store.create("owner", profile, "second.zpl", "zpl", b"second", None)
+    batch = store.create_batch("owner", [(first.identifier, 1)])
+    entered_send = threading.Event()
+    finish_send = threading.Event()
+    sends = []
+
+    def wait_during_send(payload, _profile):
+        sends.append(payload)
+        entered_send.set()
+        finish_send.wait(timeout=2)
+
+    monkeypatch.setattr("zebra_print.jobs.send_payload", wait_during_send)
+    sender = threading.Thread(target=store.start_batch, args=(batch, 1))
+    sender.start()
+    try:
+        assert entered_send.wait(timeout=1)
+        assert store.start_batch(batch, 1) == "sending"
+        assert store.print_job(second) == "printer_busy"
+        assert store.print_job(first) == "batch_reserved"
+    finally:
+        finish_send.set()
+        sender.join(timeout=2)
+        store.close()
+
+    assert batch.state == "sent"
+    assert sends == [b"first"]
 
 
 
