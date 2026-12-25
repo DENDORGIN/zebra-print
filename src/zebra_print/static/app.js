@@ -47,6 +47,14 @@
   const librarySelect = document.querySelector("#library-select");
   const templateNameInput = document.querySelector("#template-name");
   const editorMediaSelect = document.querySelector("#editor-media");
+  const mediaManagerSelect = document.querySelector("#media-manager-select");
+  const mediaNameInput = document.querySelector("#media-name");
+  const mediaWidthInput = document.querySelector("#media-width");
+  const mediaHeightInput = document.querySelector("#media-height");
+  const mediaSaveButton = document.querySelector("#media-save");
+  const mediaNewButton = document.querySelector("#media-new");
+  const mediaDeleteButton = document.querySelector("#media-delete");
+  const mediaManagerStatus = document.querySelector("#media-manager-status");
   const editorCenterButton = document.querySelector("#editor-center");
   const templateStatus = document.querySelector("#template-status");
   const templateNewButton = document.querySelector("#template-new");
@@ -93,6 +101,10 @@
   let editorPreviewObjectUrl = null;
   let openTemplateId = null;
   let libraryTemplates = [];
+  let mediaProfiles = [];
+  let editingMediaId = null;
+  let mediaSaving = false;
+  let mediaStatusState = {key: "", kind: "", params: {}};
   const templateStatusStates = new Map();
   let statusState = {key: "", kind: "", params: {}};
   let buttonState = {key: "file.prepare", params: {}};
@@ -378,7 +390,7 @@
     discardBatchButton.hidden = !batchId || !batchState || sending || batchSending
       || ["unknown", "recovering", "sent"].includes(batchState.state);
     discardBatchButton.disabled = confirming || preparing || sending || saving;
-    saveButton.disabled = saving || sending || preparing;
+    saveButton.disabled = saving || sending || preparing || mediaSaving;
     const completedBatch = batchId && batchState?.state === "sent";
     readyTemplateAdd.disabled = saving || preparing || sending || confirming
       || Boolean(batchId && !completedBatch) || !readyTemplateSelect.value || (!completedBatch && queueItems.length >= 10);
@@ -390,6 +402,14 @@
     templateSaveButton.disabled = saving || preparing || sending || confirming || overlaps || incompleteImage || !templateNameInput.value.trim();
     templateSaveAsButton.disabled = saving || preparing || sending || confirming || overlaps || incompleteImage || !templateNameInput.value.trim();
     templateDeleteButton.disabled = saving || preparing || sending || confirming || !librarySelect.value;
+    mediaManagerSelect.disabled = mediaSaving;
+    mediaNameInput.disabled = mediaSaving;
+    mediaWidthInput.disabled = mediaSaving || Boolean(mediaProfiles.find((media) => media.id === editingMediaId)?.in_use);
+    mediaHeightInput.disabled = mediaSaving || Boolean(mediaProfiles.find((media) => media.id === editingMediaId)?.in_use);
+    mediaSaveButton.disabled = mediaSaving;
+    mediaNewButton.disabled = mediaSaving;
+    mediaDeleteButton.disabled = mediaSaving || !editingMediaId
+      || Boolean(mediaProfiles.find((media) => media.id === editingMediaId)?.in_use);
     templateNameInput.disabled = saving || preparing || sending || confirming;
     editorMediaSelect.disabled = saving || preparing || sending || confirming;
     for (const item of editorElements) item.node.disabled = saving || preparing || sending || confirming;
@@ -440,6 +460,60 @@
       element.className = "status " + state.kind;
     }
   };
+  const setMediaStatus = (key, kind = "", params = {}) => {
+    mediaStatusState = {key, kind, params};
+    mediaManagerStatus.textContent = key ? t(key, params) : "";
+    mediaManagerStatus.className = "status media-manager-status " + kind;
+  };
+  const rerenderMediaStatus = () => {
+    mediaManagerStatus.textContent = mediaStatusState.key ? t(mediaStatusState.key, mediaStatusState.params) : "";
+    mediaManagerStatus.className = "status media-manager-status " + mediaStatusState.kind;
+  };
+  const updateMediaSelects = () => {
+    for (const select of [settings.elements.namedItem("media_id"), editorMediaSelect]) {
+      const selected = select.value;
+      const options = mediaProfiles.map((media) => {
+        const option = document.createElement("option");
+        option.value = media.id;
+        option.textContent = media.builtin
+          ? media.name : `${media.name} · ${media.width_mm} × ${media.height_mm} mm`;
+        option.dataset.widthMm = String(media.width_mm);
+        option.dataset.heightMm = String(media.height_mm);
+        return option;
+      });
+      select.replaceChildren(...options);
+      select.value = mediaProfiles.some((media) => media.id === selected) ? selected : (mediaProfiles[0]?.id || "");
+    }
+    const selected = mediaManagerSelect.value;
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = t("media.select_placeholder");
+    const customMedia = mediaProfiles.filter((media) => !media.builtin);
+    mediaManagerSelect.replaceChildren(placeholder, ...customMedia.map((media) => {
+      const option = document.createElement("option");
+      option.value = media.id;
+      option.textContent = `${media.name} · ${media.width_mm} × ${media.height_mm} mm`;
+      return option;
+    }));
+    const nextSelection = customMedia.some((media) => media.id === (editingMediaId || selected))
+      ? (editingMediaId || selected) : "";
+    mediaManagerSelect.value = nextSelection;
+    editingMediaId = nextSelection || null;
+    refreshControls();
+  };
+  const loadMediaCatalog = async (refreshPreview = true) => {
+    try {
+      const response = await fetch("/media", {cache: "no-store"});
+      const result = await readResponse(response);
+      mediaProfiles = Array.isArray(result.media) ? result.media : [];
+      updateMediaSelects();
+      if (refreshPreview) updateEditorPreview();
+      if (!mediaProfiles.some((media) => !media.builtin)) setMediaStatus("media.empty");
+      else if (mediaStatusState.key === "media.empty") setMediaStatus("");
+    } catch (error) {
+      setMediaStatus(error.errorCode || "error.request_not_completed", "error", error.errorParams || {});
+    }
+  };
   const updateTemplateSelects = () => {
     const fill = (select, placeholderKey, availableTemplates = libraryTemplates) => {
       const selected = select.value;
@@ -488,6 +562,81 @@
       cache: "no-store",
     });
     return readResponse(response);
+  };
+  const chooseManagedMedia = () => {
+    editingMediaId = mediaManagerSelect.value || null;
+    const media = mediaProfiles.find((item) => item.id === editingMediaId);
+    mediaNameInput.value = media?.name || "";
+    mediaWidthInput.value = media ? String(media.width_mm) : "";
+    mediaHeightInput.value = media ? String(media.height_mm) : "";
+    setMediaStatus(media?.in_use ? "media.in_use" : "");
+    refreshControls();
+  };
+  const startNewMedia = () => {
+    editingMediaId = null;
+    mediaManagerSelect.value = "";
+    mediaNameInput.value = "";
+    mediaWidthInput.value = "";
+    mediaHeightInput.value = "";
+    setMediaStatus("");
+    refreshControls();
+    mediaNameInput.focus();
+  };
+  const saveManagedMedia = async () => {
+    const name = mediaNameInput.value.trim();
+    const width = Number(mediaWidthInput.value);
+    const height = Number(mediaHeightInput.value);
+    if (!name || !Number.isInteger(width) || !Number.isInteger(height)) {
+      setMediaStatus("error.media_invalid", "error");
+      return;
+    }
+    const creating = !editingMediaId;
+    const identifier = editingMediaId;
+    mediaSaving = true;
+    refreshControls();
+    try {
+      const saved = await templateRequest(
+        creating ? "POST" : "PUT",
+        creating ? "/media" : "/media/" + encodeURIComponent(identifier),
+        {name, width_mm: width, height_mm: height},
+      );
+      editingMediaId = creating ? saved.id : identifier;
+      await loadMediaCatalog();
+      setMediaStatus(creating ? "media.created" : "media.saved", "success");
+    } catch (error) {
+      setMediaStatus(error.errorCode || "error.request_not_completed", "error", error.errorParams || {});
+    } finally {
+      mediaSaving = false;
+      refreshControls();
+    }
+  };
+  const deleteManagedMedia = async () => {
+    const media = mediaProfiles.find((item) => item.id === editingMediaId);
+    if (!media || media.in_use || mediaSaving) return;
+    const accepted = await confirmAction({
+      titleKey: "media.delete_title",
+      descriptionKey: "media.delete_confirm",
+      fileName: media.name,
+      cancelKey: "modal.cancel",
+      acceptKey: "media.delete",
+    });
+    if (!accepted) return;
+    mediaSaving = true;
+    refreshControls();
+    try {
+      await templateRequest("DELETE", "/media/" + encodeURIComponent(media.id));
+      editingMediaId = null;
+      mediaNameInput.value = "";
+      mediaWidthInput.value = "";
+      mediaHeightInput.value = "";
+      await loadMediaCatalog();
+      setMediaStatus("media.deleted", "success");
+    } catch (error) {
+      setMediaStatus(error.errorCode || "error.request_not_completed", "error", error.errorParams || {});
+    } finally {
+      mediaSaving = false;
+      refreshControls();
+    }
   };
   const discard = (job) => {
     if (job) postJson(jobPath(job) + "/discard", {}).catch(() => {
@@ -943,6 +1092,7 @@
       templateNameInput.value = saved.name;
       editorDirty = false;
       await loadTemplateLibrary();
+      await loadMediaCatalog();
       librarySelect.value = saved.id;
       setTemplateStatus(templateStatus, create ? "templates.saved" : "templates.updated", "success", {name: saved.name});
     } catch (error) {
@@ -981,6 +1131,7 @@
         editorDirty = true;
       }
       await loadTemplateLibrary();
+      await loadMediaCatalog();
       librarySelect.value = "";
       setTemplateStatus(templateStatus, "templates.deleted", "success", {name: selected.name});
     } catch (error) {
@@ -1293,6 +1444,10 @@
   templateSaveButton.addEventListener("click", () => saveTemplate(false));
   templateSaveAsButton.addEventListener("click", () => saveTemplate(true));
   templateDeleteButton.addEventListener("click", deleteSelectedTemplate);
+  mediaManagerSelect.addEventListener("change", chooseManagedMedia);
+  mediaNewButton.addEventListener("click", startNewMedia);
+  mediaSaveButton.addEventListener("click", saveManagedMedia);
+  mediaDeleteButton.addEventListener("click", deleteManagedMedia);
   templateNameInput.addEventListener("input", () => {
     editorDirty = true;
     invalidateDesignedJob();
@@ -1327,6 +1482,7 @@
         renderQueue();
       }
       applyPrinter(saved.printer);
+      await loadMediaCatalog(false);
       updateEditorPreview();
       showStatus(changed && selectedFile
         ? "status.profile_saved_prepare"
@@ -1873,7 +2029,9 @@
       document.documentElement.lang = preference.language;
       languageSelect.value = preference.manual ? preference.language : "browser";
       applyTranslations();
+      updateMediaSelects();
       updateTemplateSelects();
+      rerenderMediaStatus();
       rerenderTemplateStatuses();
       updateEditorLabels();
       updateEditorPreview();
@@ -1897,5 +2055,6 @@
   renderQueue();
   refreshControls();
   loadTemplateLibrary();
+  loadMediaCatalog();
   restoreBatch();
 })();

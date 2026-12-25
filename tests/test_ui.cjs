@@ -38,6 +38,11 @@ test("home page separates accessible print and layout tabs", () => {
   assert.match(template, /id="editor-preview-board"[^>]*role="img"/);
   assert.match(template, /<img id="editor-preview-image" class="editor-preview-image" alt="" hidden>/);
   assert.match(template, /id="editor-preview-status"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(template, /id="media-manager-heading"[^>]*data-i18n="media\.manage_heading"/);
+  assert.match(template, /id="media-manager-status"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(stylesheet, /\.media-manager \{ display: grid;[^}]*border-top:/);
+  assert.match(stylesheet, /\.media-dimensions \{ display: grid; grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
+  assert.match(stylesheet, /\.secondary-button:disabled \{ cursor: not-allowed;/);
   assert.match(stylesheet, /\.editor-preview-board \{[^}]*width: min\(100%,/);
   assert.match(stylesheet, /\.editor-preview-elements \{ overflow: hidden;/);
   assert.match(stylesheet, /@media \(max-width: 360px\) \{\s*\.editor-toolbar \{ display: grid; grid-template-columns: minmax\(0, 1fr\); \}\s*\.editor-toolbar button \{ width: 100%; \}/);
@@ -46,17 +51,24 @@ test("home page separates accessible print and layout tabs", () => {
 
 const MEDIA_DIMENSIONS = {
   "100x150": [100, 150], "40x25": [40, 25], "32x25": [32, 25],
-  "57x43": [57, 43], "50x30": [50, 30],
+  "57x43": [57, 43], "50x30": [50, 30], "custom-size": [60, 40],
 };
 
-async function fixture(existingSessionStorage = null, savedTemplates = [], {deferPreview = false} = {}) {
+async function fixture(existingSessionStorage = null, savedTemplates = [], {
+  deferPreview = false, customMedia = [], printerMediaId = "100x150",
+} = {}) {
   const elements = new Map();
   const requests = [];
   const previewRequests = [];
   const templates = savedTemplates;
+  const mediaProfiles = Object.entries(MEDIA_DIMENSIONS).filter(([id]) => id !== "custom-size").map(([id, [width_mm, height_mm]]) => ({
+    id, name: `${width_mm} × ${height_mm} mm`, width_mm, height_mm, builtin: true, in_use: false,
+  }));
+  mediaProfiles.push(...customMedia);
+  const [printerWidth, printerHeight] = MEDIA_DIMENSIONS[printerMediaId] || [100, 150];
   const printer = {
     name: "Synthetic receiver", host: "127.0.0.1", port: 19010, dpi: 203,
-    media_id: "100x150", media_width_mm: 100, media_height_mm: 150, revision: "a",
+    media_id: printerMediaId, media_width_mm: printerWidth, media_height_mm: printerHeight, revision: "a",
   };
   let activeElement = null;
   const savedSession = new Map();
@@ -70,7 +82,7 @@ async function fixture(existingSessionStorage = null, savedTemplates = [], {defe
   function makeElement(selector) {
     return {
       selector, textContent: "", firstElementChild: {textContent: ""}, events: {}, files: [], children: [], attributes: {},
-      content: selector.includes("printer-revision") ? "a" : "test-csrf", value: "", hidden: false, disabled: false,
+      content: selector.includes("printer-revision") ? "a" : "test-csrf", value: "", hidden: false, disabled: false, dataset: {},
       style: {setProperty(name, value) { this[name] = value; }},
       isConnected: true,
       classList: {add() {}, remove() {}},
@@ -144,7 +156,7 @@ async function fixture(existingSessionStorage = null, savedTemplates = [], {defe
     crypto: webcrypto,
     FormData: function() {
       return {get: (name) => ({
-        name: "Synthetic receiver", host: "127.0.0.1", port: "19010", dpi: "203", media_id: "40x25",
+        name: "Synthetic receiver", host: "127.0.0.1", port: "19010", dpi: "203", media_id: element("#printer-media").value,
       })[name]};
     },
     fetch(url, options = {}) {
@@ -166,6 +178,13 @@ async function fixture(existingSessionStorage = null, savedTemplates = [], {defe
         const language = path.basename(url, ".json");
         const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, "../src/zebra_print/static/i18n", language + ".json"), "utf8"));
         return Promise.resolve({ok: true, json: async () => catalog});
+      }
+      if (url === "/media" && (!options.method || options.method === "GET")) {
+        const media = mediaProfiles.map((item) => ({
+          ...item,
+          in_use: item.id === printer.media_id || templates.some((templateRecord) => templateRecord.media_id === item.id),
+        }));
+        return Promise.resolve({ok: true, json: async () => ({media})});
       }
       if (url === "/templates" && (!options.method || options.method === "GET")) {
         return Promise.resolve({ok: true, json: async () => ({
@@ -189,6 +208,18 @@ async function fixture(existingSessionStorage = null, savedTemplates = [], {defe
             const id = url.split("/").at(-1);
             const index = templates.findIndex((item) => item.id === id);
             if (index >= 0) templates.splice(index, 1);
+          } else if (url === "/media" && options.method === "POST" && status < 300) {
+            mediaProfiles.push({...data, builtin: false, in_use: false});
+          } else if (url.startsWith("/media/") && options.method === "PUT" && status < 300) {
+            const id = decodeURIComponent(url.split("/").at(-1));
+            const index = mediaProfiles.findIndex((item) => item.id === id);
+            if (index >= 0) mediaProfiles[index] = {...mediaProfiles[index], ...data};
+          } else if (url.startsWith("/media/") && options.method === "DELETE" && status < 300) {
+            const id = decodeURIComponent(url.split("/").at(-1));
+            const index = mediaProfiles.findIndex((item) => item.id === id);
+            if (index >= 0) mediaProfiles.splice(index, 1);
+          } else if (url === "/settings/printer" && options.method === "POST" && status < 300) {
+            printer.media_id = JSON.parse(options.body).media_id;
           }
           resolve({ok: status >= 200 && status < 300, status, json: async () => data});
         }, reject});
@@ -210,7 +241,7 @@ async function fixture(existingSessionStorage = null, savedTemplates = [], {defe
   const remove = () => element("#remove-file").events.click();
   const prepared = (id, type = "zpl", pages = 1) => ({id, pages, type, printer, width_dots: 800, height_dots: 1200, dpi: 203});
   return {
-    element, button, input, choose, chooseFiles, remove, prepared, requests, previewRequests, document, sessionStorage,
+    element, button, input, choose, chooseFiles, remove, prepared, requests, previewRequests, document, sessionStorage, mediaProfiles,
     printer,
     dialog: element("#confirmation-dialog"),
     cancelConfirmation: element("#confirmation-cancel"),
@@ -220,6 +251,136 @@ async function fixture(existingSessionStorage = null, savedTemplates = [], {defe
 
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
 const rowCopyInput = (row) => row.children[1].children[0].children[0];
+
+test("custom media controls update both selectors, retain failed input, and support CRUD", async () => {
+  const ui = await fixture();
+  await nextTurn();
+  ui.element("#media-new").events.click();
+  assert.equal(ui.document.activeElement, ui.element("#media-name"));
+  ui.element("#media-name").value = "Custom roll";
+  ui.element("#media-width").value = "60";
+  ui.element("#media-height").value = "40";
+
+  const creating = ui.element("#media-save").events.click();
+  const createRequest = ui.requests.at(-1);
+  assert.equal(createRequest.url, "/media");
+  assert.equal(createRequest.method, "POST");
+  assert.deepEqual(JSON.parse(createRequest.body), {name: "Custom roll", width_mm: 60, height_mm: 40});
+  createRequest.respond({id: "custom-size", name: "Custom roll", width_mm: 60, height_mm: 40, builtin: false, in_use: false}, 201);
+  await creating;
+  assert.ok(ui.element("#printer-media").children.some((option) => option.value === "custom-size"));
+  assert.ok(ui.element("#editor-media").children.some((option) => option.value === "custom-size"));
+  ui.element("#editor-media").value = "custom-size";
+  assert.deepEqual(ui.element("#editor-media").selectedOptions[0].dataset, {widthMm: "60", heightMm: "40"});
+
+  ui.element("#media-manager-select").value = "custom-size";
+  ui.element("#media-manager-select").events.change();
+  ui.element("#media-name").value = "Keep this name";
+  ui.element("#media-width").value = "61";
+  ui.element("#media-height").value = "41";
+  const failedUpdate = ui.element("#media-save").events.click();
+  const updateRequest = ui.requests.at(-1);
+  assert.equal(updateRequest.method, "PUT");
+  updateRequest.respond({error_code: "error.media_invalid"}, 400);
+  await failedUpdate;
+  assert.equal(ui.element("#media-name").value, "Keep this name");
+  assert.equal(ui.element("#media-width").value, "61");
+  assert.equal(ui.element("#media-height").value, "41");
+  assert.match(ui.element("#media-manager-status").className, /\bstatus\b/);
+  assert.match(ui.element("#media-manager-status").className, /\berror\b/);
+
+  const deletion = ui.element("#media-delete").events.click();
+  await nextTurn();
+  assert.equal(ui.dialog.open, true);
+  ui.acceptConfirmation.events.click();
+  await nextTurn();
+  const deleteRequest = ui.requests.at(-1);
+  assert.equal(deleteRequest.method, "DELETE");
+  deleteRequest.respond({deleted: true});
+  await deletion;
+  assert.equal(ui.mediaProfiles.some((media) => media.id === "custom-size"), false);
+  assert.equal(ui.element("#media-name").value, "");
+});
+
+test("custom media becomes deletable after the printer profile stops using it", async () => {
+  const ui = await fixture(null, [], {
+    customMedia: [{id: "custom-size", name: "Custom roll", width_mm: 60, height_mm: 40, builtin: false}],
+  });
+  ui.element("#media-manager-select").value = "custom-size";
+  ui.element("#media-manager-select").events.change();
+
+  ui.element("#printer-media").value = "custom-size";
+  const saving = ui.element("#printer-settings").events.submit({preventDefault() {}});
+  const customProfileRequest = ui.requests.at(-1);
+  assert.equal(JSON.parse(customProfileRequest.body).media_id, "custom-size");
+  customProfileRequest.respond({printer: {
+    ...ui.printer, media_id: "custom-size", media_width_mm: 60, media_height_mm: 40, revision: "b",
+  }});
+  await saving;
+  assert.equal(ui.element("#media-delete").disabled, true);
+
+  ui.element("#printer-media").value = "40x25";
+  const changing = ui.element("#printer-settings").events.submit({preventDefault() {}});
+  const builtInProfileRequest = ui.requests.at(-1);
+  assert.equal(JSON.parse(builtInProfileRequest.body).media_id, "40x25");
+  builtInProfileRequest.respond({printer: {
+    ...ui.printer, media_id: "40x25", media_width_mm: 40, media_height_mm: 25, revision: "c",
+  }});
+  await changing;
+  assert.equal(ui.element("#media-delete").disabled, false);
+});
+
+test("saving a layout that uses custom media locks its deletion", async () => {
+  const ui = await fixture(null, [], {
+    customMedia: [{id: "custom-size", name: "Custom roll", width_mm: 60, height_mm: 40, builtin: false}],
+  });
+  ui.element("#media-manager-select").value = "custom-size";
+  ui.element("#media-manager-select").events.change();
+  assert.equal(ui.element("#media-delete").disabled, false);
+
+  ui.element("#editor-media").value = "custom-size";
+  ui.element("#editor-add-text").events.click();
+  const fieldset = ui.element("#editor-elements").children[0];
+  fieldset.children[1].children[1].value = "Synthetic";
+  ui.element("#template-name").value = "Custom layout";
+  const saving = ui.element("#template-save").events.click();
+  const request = ui.requests.at(-1);
+  assert.equal(request.url, "/templates");
+  assert.equal(JSON.parse(request.body).media_id, "custom-size");
+  request.respond({
+    id: "custom-template", name: "Custom layout", media_id: "custom-size",
+    elements: [{type: "text", value: "Synthetic", x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 8}],
+  }, 201);
+  await saving;
+
+  assert.equal(ui.element("#media-delete").disabled, true);
+});
+
+test("custom media becomes deletable after the saved layout using it is deleted", async () => {
+  const template = {
+    id: "custom-template", name: "Custom label", media_id: "custom-size", updated_at: "2026-12-25T12:00:00Z",
+    elements: [{type: "text", value: "Synthetic", x_mm: 1, y_mm: 1, width_mm: 20, height_mm: 8}],
+  };
+  const ui = await fixture(null, [template], {
+    customMedia: [{id: "custom-size", name: "Custom roll", width_mm: 60, height_mm: 40, builtin: false}],
+  });
+  ui.element("#media-manager-select").value = "custom-size";
+  ui.element("#media-manager-select").events.change();
+  assert.equal(ui.element("#media-delete").disabled, true);
+
+  ui.element("#library-select").value = template.id;
+  ui.element("#library-select").events.change();
+  const deleting = ui.element("#template-delete").events.click();
+  ui.acceptConfirmation.events.click();
+  await nextTurn();
+  const request = ui.requests.at(-1);
+  assert.equal(request.method, "DELETE");
+  request.respond({deleted: true});
+  await deleting;
+
+  assert.equal(ui.element("#media-delete").disabled, false);
+});
+
 const batchPayload = (id, state, attempt, items) => ({
   id,
   state,

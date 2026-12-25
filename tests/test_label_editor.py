@@ -11,7 +11,7 @@ from PIL import Image
 
 from zebra_print.image_assets import validate_image
 from zebra_print.label_editor import preview_bytes, render_label
-from zebra_print.profiles import MEDIA_PROFILES, profile_from_data
+from zebra_print.profiles import MEDIA_PROFILES, MediaCatalog, profile_from_data
 
 
 def _element(element_type: str, value: str, **geometry: float) -> dict[str, object]:
@@ -93,6 +93,32 @@ def test_qr_and_code128_decode_for_each_media_in_preview_and_zpl(media, dpi):
 
     assert _decoded_texts(image) == expected
     assert _decoded_texts(_rebuild_zpl_image(zpl, image.size)) == expected
+
+
+@pytest.mark.parametrize("dpi,dots_per_mm", [(203, 8), (300, 12)])
+def test_custom_media_geometry_renders_text_qr_and_code128_in_preview_and_zpl(tmp_path, dpi, dots_per_mm):
+    catalog = MediaCatalog(tmp_path / "media.json")
+    media = catalog.create({"name": "Synthetic custom", "width_mm": 60, "height_mm": 40})
+    profile = profile_from_data({"host": "localhost", "dpi": dpi, "media_id": media.identifier}, catalog.resolve)
+    image, zpl = render_label(
+        [
+            _element("qr", "CUSTOM-QR-42", x_mm=1, y_mm=1, width_mm=18, height_mm=18),
+            _element("code128", "CUSTOM-128", x_mm=2, y_mm=21, width_mm=48, height_mm=11),
+            _element("text", "CUSTOM LABEL", x_mm=2, y_mm=34, width_mm=40, height_mm=5),
+        ],
+        profile,
+    )
+    expected_size = (60 * dots_per_mm, 40 * dots_per_mm)
+    expected_codes = ["CUSTOM-128", "CUSTOM-QR-42"]
+
+    assert profile.width_dots == expected_size[0]
+    assert profile.height_dots == expected_size[1]
+    assert image.size == expected_size
+    assert _decoded_texts(image) == expected_codes
+    assert _decoded_texts(_rebuild_zpl_image(zpl, expected_size)) == expected_codes
+    with Image.open(io.BytesIO(preview_bytes(image))) as preview:
+        assert preview.size == expected_size
+        assert _decoded_texts(preview) == expected_codes
 
 
 @pytest.mark.parametrize("dpi", [203, 300])

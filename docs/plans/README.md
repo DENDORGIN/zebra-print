@@ -8,6 +8,8 @@
 | [Черга друку PDF і ZPL](03-implemented/2026-12-24-mixed-print-queue.md) | IMPLEMENTED |
 | [Ярлик Zebra Print для Linux](02-in-progress/2026-12-24-linux-desktop-launcher.md) | IN_PROGRESS |
 | [Розміри носія та редактор етикеток](03-implemented/2026-12-24-media-profiles-and-label-editor.md) | IMPLEMENTED |
+| [Користувацькі розміри етикеток](03-implemented/2026-12-25-user-defined-media-sizes.md) | IMPLEMENTED |
+| [Видалення власного носія при пошкодженому макеті](03-implemented/2026-12-25-media-delete-blocked-by-corrupt-template.md) | IMPLEMENTED |
 | [Масштабування Code 128 за шириною області](03-implemented/2026-12-25-code128-width-scaling.md) | IMPLEMENTED |
 | [Центрування вмісту макета на етикетці](03-implemented/2026-12-25-label-content-centering.md) | IMPLEMENTED |
 | [Вкладки друку й бібліотека власних макетів](02-in-progress/2026-12-25-label-workflow-tabs-and-local-template-library.md) | IN_PROGRESS |

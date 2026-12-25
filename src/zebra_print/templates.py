@@ -16,10 +16,10 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from zebra_print.i18n import LocalizedValueError
-from zebra_print.profiles import MEDIA_BY_ID
+from zebra_print.profiles import MEDIA_BY_ID, MediaProfile
 from zebra_print.template_assets import (
     cleanup_unreferenced_assets,
     initialize_asset_store,
@@ -40,6 +40,7 @@ MAX_TEXT_LENGTH = 512
 MAX_QR_BYTES = 512
 MAX_CODE128_LENGTH = 80
 _ID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+_MEDIA_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _HASH_PATTERN = re.compile(r"[0-9a-f]{64}")
 _LOCK_NAME = ".zebra-print-templates.lock"
 logger = logging.getLogger("zebra_print.templates")
@@ -73,8 +74,11 @@ class TemplateStore:
 
     MAX_TEMPLATE_BYTES = MAX_TEMPLATE_BYTES
 
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self, root: Path, media_resolver: Callable[[str], MediaProfile | None] | None = None,
+    ) -> None:
         self.root = Path(root)
+        self.media_resolver = media_resolver or MEDIA_BY_ID.get
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -123,9 +127,8 @@ class TemplateStore:
             raise LocalizedValueError("error.template_not_found")
         return f"{identifier}.json"
 
-    @staticmethod
     def _validate_model(
-        data: object, *, allow_empty: bool = False,
+        self, data: object, *, allow_empty: bool = False,
     ) -> tuple[str, str, list[dict[str, object]]]:
         if not isinstance(data, dict) or set(data) != {"name", "media_id", "elements"}:
             raise LocalizedValueError("error.template_invalid")
@@ -138,7 +141,7 @@ class TemplateStore:
             or len(name.strip()) > 80
             or any(ord(char) < 32 or ord(char) == 127 for char in name)
             or not isinstance(media_id, str)
-            or media_id not in MEDIA_BY_ID
+            or self.media_resolver(media_id) is None
             or not isinstance(elements, list)
             or len(elements) > MAX_ELEMENTS
         ):
@@ -149,7 +152,9 @@ class TemplateStore:
             name.encode("utf-8")
         except UnicodeEncodeError as exc:
             raise LocalizedValueError("error.template_invalid") from exc
-        media = MEDIA_BY_ID[media_id]
+        media = self.media_resolver(media_id)
+        if media is None:
+            raise LocalizedValueError("error.template_invalid")
         clean_elements: list[dict[str, object]] = []
         for element in elements:
             base_keys = {"type", "value", "x_mm", "y_mm", "width_mm", "height_mm"}
@@ -270,7 +275,7 @@ class TemplateStore:
             "updated_at": updated_at,
         }
 
-    def _read_record(self, directory_fd: int, identifier: str) -> dict[str, object]:
+    def _read_record_data(self, directory_fd: int, identifier: str) -> object:
         filename = self._record_name(identifier)
         try:
             descriptor = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
@@ -300,7 +305,10 @@ class TemplateStore:
             data = json.loads(chunks, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError) as exc:
             raise LocalizedValueError("error.template_corrupt") from exc
-        return self._validate_record(data, identifier, directory_fd)
+        return data
+
+    def _read_record(self, directory_fd: int, identifier: str) -> dict[str, object]:
+        return self._validate_record(self._read_record_data(directory_fd, identifier), identifier, directory_fd)
 
     @staticmethod
     def _encode(record: dict[str, object]) -> bytes:
@@ -380,6 +388,31 @@ class TemplateStore:
                 except LocalizedValueError as exc:
                     errors.append({"id": identifier, "error_code": exc.key})
         return templates, errors
+
+    def media_references(self) -> tuple[set[str], bool]:
+        references: set[str] = set()
+        uncertain = False
+        try:
+            with self._locked_directory() as directory_fd:
+                identifiers = sorted(
+                    filename[:-5]
+                    for filename in os.listdir(directory_fd)
+                    if filename.endswith(".json") and _ID_PATTERN.fullmatch(filename[:-5])
+                )
+                for identifier in identifiers:
+                    try:
+                        data = self._read_record_data(directory_fd, identifier)
+                    except LocalizedValueError:
+                        uncertain = True
+                        continue
+                    media_id = data.get("media_id") if isinstance(data, dict) else None
+                    if not isinstance(media_id, str) or not _MEDIA_REFERENCE_PATTERN.fullmatch(media_id):
+                        uncertain = True
+                        continue
+                    references.add(media_id)
+        except OSError:
+            return references, True
+        return references, uncertain
 
     def get(self, identifier: str) -> dict[str, object]:
         with self._locked_directory() as directory_fd:

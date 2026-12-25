@@ -63,6 +63,16 @@
           <div class="field-row"><div><label for="printer-port" data-i18n="printer.port">__I18N_printer.port__</label><input id="printer-port" name="port" inputmode="numeric" value="__PRINTER_PORT__" required></div><div><label for="printer-dpi" data-i18n="printer.resolution">__I18N_printer.resolution__</label><select id="printer-dpi" name="dpi"><option value="203">203 dpi</option><option value="300">300 dpi</option></select></div></div>
           <label for="printer-media" data-i18n="printer.media">__I18N_printer.media__</label><select id="printer-media" name="media_id">__MEDIA_OPTIONS__</select>
           <button class="secondary-button" type="submit" data-i18n="printer.save">__I18N_printer.save__</button>
+          <section class="media-manager" aria-labelledby="media-manager-heading">
+            <h3 id="media-manager-heading" data-i18n="media.manage_heading">__I18N_media.manage_heading__</h3>
+            <label for="media-manager-select" data-i18n="media.select_label">__I18N_media.select_label__</label>
+            <select id="media-manager-select" aria-describedby="media-manager-status"><option value="" data-i18n="media.select_placeholder">__I18N_media.select_placeholder__</option></select>
+            <div class="media-manager-actions"><button id="media-new" class="secondary-button" type="button" data-i18n="media.new">__I18N_media.new__</button><button id="media-delete" class="secondary-button" type="button" data-i18n="media.delete" disabled>__I18N_media.delete__</button></div>
+            <label for="media-name" data-i18n="media.name">__I18N_media.name__</label><input id="media-name" maxlength="80" autocomplete="off">
+            <div class="media-dimensions"><div><label for="media-width" data-i18n="media.width">__I18N_media.width__</label><input id="media-width" type="number" min="1" max="999" step="1" inputmode="numeric"></div><div><label for="media-height" data-i18n="media.height">__I18N_media.height__</label><input id="media-height" type="number" min="1" max="999" step="1" inputmode="numeric"></div></div>
+            <button id="media-save" class="secondary-button" type="button" data-i18n="media.save">__I18N_media.save__</button>
+            <p id="media-manager-status" class="status media-manager-status" role="status" aria-live="polite"></p>
+          </section>
         </form>
         <div class="spec-note"><span class="note-icon" aria-hidden="true">i</span><p data-i18n="printer.spec_note">__I18N_printer.spec_note__</p></div>
       </aside>

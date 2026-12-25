@@ -184,6 +184,56 @@ def test_unknown_version_and_corrupt_files_are_reported_without_hiding_valid_ent
     _expect_error("template_corrupt", lambda: store.get(corrupt_id))
 
 
+def test_media_references_are_read_from_corrupt_records_when_ids_are_trustworthy(tmp_path):
+    root = tmp_path / "templates"
+    store = TemplateStore(root)
+    references = {"58x43", str(uuid.uuid4())}
+    for media_id in references:
+        identifier = str(uuid.uuid4())
+        (root / f"{identifier}.json").write_text(json.dumps({
+            "schema_version": 1,
+            "id": identifier,
+            "name": 42,
+            "media_id": media_id,
+            "elements": [],
+            "created_at": "2026-12-25T00:00:00Z",
+            "updated_at": "2026-12-25T00:00:00Z",
+        }), encoding="utf-8")
+
+    known, uncertain = store.media_references()
+
+    assert known == references
+    assert uncertain is False
+
+
+def test_media_references_fail_closed_for_unreadable_or_missing_media_ids_without_rewriting(tmp_path):
+    root = tmp_path / "templates"
+    store = TemplateStore(root)
+    unreadable_id = str(uuid.uuid4())
+    duplicate_id = str(uuid.uuid4())
+    missing_id = str(uuid.uuid4())
+    symlink_id = str(uuid.uuid4())
+    unreadable_path = root / f"{unreadable_id}.json"
+    duplicate_path = root / f"{duplicate_id}.json"
+    missing_path = root / f"{missing_id}.json"
+    outside_path = tmp_path / "outside.json"
+    symlink_path = root / f"{symlink_id}.json"
+    unreadable_path.write_bytes(b"{broken")
+    duplicate_path.write_bytes(b'{"media_id":"58x43","media_id":"40x25"}')
+    missing_data = {"schema_version": 1, "id": missing_id, "name": "Missing media", "elements": []}
+    missing_path.write_text(json.dumps(missing_data), encoding="utf-8")
+    outside_data = json.dumps({"media_id": "58x43"})
+    outside_path.write_text(outside_data, encoding="utf-8")
+    symlink_path.symlink_to(outside_path)
+    originals = {path: path.read_bytes() for path in (unreadable_path, duplicate_path, missing_path, outside_path)}
+
+    references, uncertain = store.media_references()
+
+    assert references == set()
+    assert uncertain is True
+    assert {path: path.read_bytes() for path in originals} == originals
+
+
 def test_template_store_rejects_symlink_and_oversized_records(tmp_path):
     root = tmp_path / "templates"
     outside = tmp_path / "outside.json"

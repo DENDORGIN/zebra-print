@@ -30,7 +30,7 @@ from zebra_print.i18n import (
 from zebra_print.pdf import convert_pdf
 from zebra_print.profiles import (
     MEDIA_BY_ID,
-    MEDIA_PROFILES,
+    MediaCatalog,
     PrinterProfile,
     config_path,
     load_profile,
@@ -73,8 +73,10 @@ class LocalPrintServer(ThreadingHTTPServer):
         template_dir: Path | None = None,
     ) -> None:
         super().__init__(address, PrintHandler)
+        self.media_lock = threading.RLock()
+        self.media_catalog = MediaCatalog(config.parent / "media.json")
         try:
-            self.profile = load_profile(config)
+            self.profile = load_profile(config, self.media_catalog.resolve)
             self.job_store = JobStore(workdir)
         except BaseException:
             super().server_close()
@@ -82,7 +84,9 @@ class LocalPrintServer(ThreadingHTTPServer):
         self.config_path = config
         self.template_store: TemplateStore | None = None
         try:
-            self.template_store = TemplateStore(template_dir or workdir.parent / "templates")
+            self.template_store = TemplateStore(
+                template_dir or workdir.parent / "templates", self.media_catalog.resolve,
+            )
         except OSError as exc:
             logger.warning("template storage unavailable error_type=%s", type(exc).__name__)
         self.profile_revision = secrets.token_urlsafe(24) if self.profile else ""
@@ -95,12 +99,50 @@ class LocalPrintServer(ThreadingHTTPServer):
             return self.profile, self.profile_revision
 
     def update_profile(self, profile: PrinterProfile) -> dict[str, object]:
-        with self.job_store.lock:
-            save_profile(self.config_path, profile)
-            if profile != self.profile:
-                self.profile = profile
-                self.profile_revision = secrets.token_urlsafe(24)
-            return _printer_payload(profile, self.profile_revision)
+        with self.media_lock:
+            self.media_catalog.ensure_healthy()
+            with self.job_store.lock:
+                save_profile(self.config_path, profile)
+                if profile != self.profile:
+                    self.profile = profile
+                    self.profile_revision = secrets.token_urlsafe(24)
+                return _printer_payload(profile, self.profile_revision)
+
+    def media_in_use(self, identifier: str) -> bool:
+        with self.media_lock:
+            profile, _ = self.profile_snapshot()
+            if profile and profile.media_id == identifier:
+                return True
+            if self.template_store is None:
+                return True
+            references, uncertain = self.template_store.media_references()
+            return uncertain or identifier in references
+
+    def media_payload(self) -> dict[str, object]:
+        with self.media_lock:
+            media_profiles = self.media_catalog.list()
+            profile, _ = self.profile_snapshot()
+            used = {profile.media_id} if profile else set()
+            if self.template_store is None:
+                used.update(media.identifier for media in media_profiles if media.identifier not in MEDIA_BY_ID)
+            else:
+                references, uncertain = self.template_store.media_references()
+                if uncertain:
+                    used.update(media.identifier for media in media_profiles if media.identifier not in MEDIA_BY_ID)
+                used.update(references)
+            return {
+                "media": [
+                    {
+                        "id": media.identifier,
+                        "name": media.name,
+                        "width_mm": media.width_mm,
+                        "height_mm": media.height_mm,
+                        "builtin": media.identifier in MEDIA_BY_ID,
+                        "in_use": media.identifier in used,
+                    }
+                    for media in media_profiles
+                ]
+            }
 
     def matches_profile(self, job: PrintJob) -> bool:
         # Called under the store lock, at the same point as send admission.
@@ -323,6 +365,16 @@ class PrintHandler(BaseHTTPRequestHandler):
             status = HTTPStatus.CONFLICT
         self._error(status, exc.key, params=exc.params)
 
+    def _media_error(self, exc: LocalizedValueError) -> None:
+        status = HTTPStatus.BAD_REQUEST
+        if exc.key == "error.media_not_found":
+            status = HTTPStatus.NOT_FOUND
+        elif exc.key in {"error.media_in_use", "error.media_readonly", "error.media_limit"}:
+            status = HTTPStatus.CONFLICT
+        elif exc.key == "error.media_storage_failed":
+            status = HTTPStatus.SERVICE_UNAVAILABLE
+        self._error(status, exc.key, params=exc.params)
+
     def _template_store_unavailable(self, exc: OSError | None = None) -> None:
         if exc:
             logger.warning("template storage unavailable error_type=%s", type(exc).__name__)
@@ -351,6 +403,20 @@ class PrintHandler(BaseHTTPRequestHandler):
             body = json.dumps(catalog(language), ensure_ascii=False).encode("utf-8")
             self._send(200, body, "application/json; charset=utf-8")
             return
+        if path == "/media":
+            token, _, _ = self._session()
+            if not token:
+                self._error(HTTPStatus.FORBIDDEN, "error.request_rejected")
+                return
+            try:
+                with self.server.media_lock:
+                    self._json(HTTPStatus.OK, self.server.media_payload())
+            except LocalizedValueError as exc:
+                self._media_error(exc)
+            except OSError as exc:
+                logger.warning("media catalog read failed error_type=%s", type(exc).__name__)
+                self._error(HTTPStatus.SERVICE_UNAVAILABLE, "error.media_storage_failed")
+            return
         if path == "/templates" or path.startswith("/templates/"):
             token, _, _ = self._session()
             if not token:
@@ -360,25 +426,26 @@ class PrintHandler(BaseHTTPRequestHandler):
                 self._template_store_unavailable()
                 return
             try:
-                if path == "/templates":
-                    templates, errors = self.server.template_store.list_templates()
-                    summaries = [
-                        {
-                            "id": template["id"],
-                            "name": template["name"],
-                            "media_id": template["media_id"],
-                            "updated_at": template["updated_at"],
-                            "printable": bool(template["elements"]),
-                        }
-                        for template in templates
-                    ]
-                    self._json(HTTPStatus.OK, {"templates": summaries, "errors": errors})
-                    return
-                pieces = path.strip("/").split("/")
-                if len(pieces) == 2:
-                    self._json(HTTPStatus.OK, self.server.template_store.get(pieces[1]))
-                    return
-                self._error(HTTPStatus.NOT_FOUND, "error.template_not_found")
+                with self.server.media_lock:
+                    if path == "/templates":
+                        templates, errors = self.server.template_store.list_templates()
+                        summaries = [
+                            {
+                                "id": template["id"],
+                                "name": template["name"],
+                                "media_id": template["media_id"],
+                                "updated_at": template["updated_at"],
+                                "printable": bool(template["elements"]),
+                            }
+                            for template in templates
+                        ]
+                        self._json(HTTPStatus.OK, {"templates": summaries, "errors": errors})
+                        return
+                    pieces = path.strip("/").split("/")
+                    if len(pieces) == 2:
+                        self._json(HTTPStatus.OK, self.server.template_store.get(pieces[1]))
+                        return
+                    self._error(HTTPStatus.NOT_FOUND, "error.template_not_found")
             except LocalizedValueError as exc:
                 self._template_error(exc)
             except OSError as exc:
@@ -412,8 +479,8 @@ class PrintHandler(BaseHTTPRequestHandler):
             media_options = "".join(
                 f'<option value="{media.identifier}" data-width-mm="{media.width_mm}" '
                 f'data-height-mm="{media.height_mm}"{" selected" if media.identifier == selected_media else ""}>'
-                f'{media.name}</option>'
-                for media in MEDIA_PROFILES
+                f'{html.escape(media.name)}</option>'
+                for media in self.server.media_catalog.display()
             )
             page = page.replace("__MEDIA_OPTIONS__", media_options)
             page = page.replace("__EDITOR_MEDIA_OPTIONS__", media_options)
@@ -474,6 +541,28 @@ class PrintHandler(BaseHTTPRequestHandler):
             self._error(403, "error.request_rejected")
             return
         path = urlsplit(self.path).path
+        if path == "/media":
+            data = self._json_body(4096)
+            if data is None:
+                self._error(HTTPStatus.BAD_REQUEST, "error.media_invalid")
+                return
+            try:
+                with self.server.media_lock:
+                    media = self.server.media_catalog.create(data)
+                self._json(HTTPStatus.CREATED, {
+                    "id": media.identifier,
+                    "name": media.name,
+                    "width_mm": media.width_mm,
+                    "height_mm": media.height_mm,
+                    "builtin": False,
+                    "in_use": False,
+                })
+            except LocalizedValueError as exc:
+                self._media_error(exc)
+            except OSError as exc:
+                logger.warning("media catalog write failed error_type=%s", type(exc).__name__)
+                self._error(HTTPStatus.SERVICE_UNAVAILABLE, "error.media_storage_failed")
+            return
         if path == "/templates/assets":
             if self.server.template_store is None:
                 self._template_store_unavailable()
@@ -517,7 +606,8 @@ class PrintHandler(BaseHTTPRequestHandler):
                 self._error(400, "error.template_invalid")
                 return
             try:
-                template = self.server.template_store.create(data, owner=token)
+                with self.server.media_lock:
+                    template = self.server.template_store.create(data, owner=token)
             except LocalizedValueError as exc:
                 self._template_error(exc)
                 return
@@ -531,7 +621,8 @@ class PrintHandler(BaseHTTPRequestHandler):
                 self._error(HTTPStatus.TOO_MANY_REQUESTS, "error.concurrent_job")
                 return
             try:
-                self._create_label_preview(token)
+                with self.server.media_lock:
+                    self._create_label_preview(token)
             finally:
                 self.server.upload_lock.release()
             return
@@ -560,10 +651,15 @@ class PrintHandler(BaseHTTPRequestHandler):
                 self._error(400, "error.printer_settings_invalid")
                 return
             try:
-                profile = profile_from_data(data)
-                printer = self.server.update_profile(profile)
+                with self.server.media_lock:
+                    self.server.media_catalog.ensure_healthy()
+                    profile = profile_from_data(data, self.server.media_catalog.resolve)
+                    printer = self.server.update_profile(profile)
             except LocalizedValueError as exc:
-                self._error(400, exc.key, params=exc.params)
+                if exc.key == "error.media_storage_failed":
+                    self._media_error(exc)
+                else:
+                    self._error(400, exc.key, params=exc.params)
                 return
             except (ValueError, OSError) as exc:
                 logger.warning("printer profile update failed type=%s", type(exc).__name__)
@@ -572,7 +668,8 @@ class PrintHandler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "name": profile.name, "dpi": profile.dpi, "printer": printer})
             return
         if path == "/labels":
-            self._create_label_job(token)
+            with self.server.media_lock:
+                self._create_label_job(token)
             return
         if path == "/jobs":
             self._create_job(token)
@@ -726,6 +823,25 @@ class PrintHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.FORBIDDEN, "error.request_rejected")
             return
         pieces = urlsplit(self.path).path.strip("/").split("/")
+        if len(pieces) == 2 and pieces[0] == "media":
+            data = self._json_body(4096)
+            if data is None:
+                self._error(HTTPStatus.BAD_REQUEST, "error.media_invalid")
+                return
+            try:
+                with self.server.media_lock:
+                    self.server.media_catalog.update(
+                        pieces[1], data, is_in_use=self.server.media_in_use,
+                    )
+            except LocalizedValueError as exc:
+                self._media_error(exc)
+                return
+            except OSError as exc:
+                logger.warning("media catalog update failed error_type=%s", type(exc).__name__)
+                self._error(HTTPStatus.SERVICE_UNAVAILABLE, "error.media_storage_failed")
+                return
+            self._json(HTTPStatus.OK, {"updated": True})
+            return
         if len(pieces) != 2 or pieces[0] != "templates":
             self._error(HTTPStatus.NOT_FOUND, "error.page_not_found")
             return
@@ -737,7 +853,8 @@ class PrintHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.BAD_REQUEST, "error.template_invalid")
             return
         try:
-            template = self.server.template_store.update(pieces[1], data, owner=token)
+            with self.server.media_lock:
+                template = self.server.template_store.update(pieces[1], data, owner=token)
         except LocalizedValueError as exc:
             self._template_error(exc)
             return
@@ -752,6 +869,19 @@ class PrintHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.FORBIDDEN, "error.request_rejected")
             return
         pieces = urlsplit(self.path).path.strip("/").split("/")
+        if len(pieces) == 2 and pieces[0] == "media":
+            try:
+                with self.server.media_lock:
+                    self.server.media_catalog.delete(pieces[1], is_in_use=self.server.media_in_use)
+            except LocalizedValueError as exc:
+                self._media_error(exc)
+                return
+            except OSError as exc:
+                logger.warning("media catalog delete failed error_type=%s", type(exc).__name__)
+                self._error(HTTPStatus.SERVICE_UNAVAILABLE, "error.media_storage_failed")
+                return
+            self._json(HTTPStatus.OK, {"deleted": True})
+            return
         if len(pieces) != 2 or pieces[0] != "templates":
             self._error(HTTPStatus.NOT_FOUND, "error.page_not_found")
             return
@@ -759,7 +889,8 @@ class PrintHandler(BaseHTTPRequestHandler):
             self._template_store_unavailable()
             return
         try:
-            self.server.template_store.delete(pieces[1])
+            with self.server.media_lock:
+                self.server.template_store.delete(pieces[1])
         except LocalizedValueError as exc:
             self._template_error(exc)
             return
@@ -871,7 +1002,7 @@ class PrintHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.BAD_REQUEST, "error.layout_invalid", params={"max": 20})
             return
         media_id = data.get("media_id")
-        media = MEDIA_BY_ID.get(media_id) if isinstance(media_id, str) else None
+        media = self.server.media_catalog.resolve(media_id) if isinstance(media_id, str) else None
         if media is None:
             self._error(HTTPStatus.BAD_REQUEST, "error.printer_media_invalid")
             return

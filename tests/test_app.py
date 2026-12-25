@@ -8,6 +8,7 @@ import re
 import socket
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 
 from PIL import Image
@@ -96,6 +97,252 @@ def _png_bytes():
     output = io.BytesIO()
     Image.new("RGBA", (4, 2), (0, 0, 0, 255)).save(output, format="PNG")
     return output.getvalue()
+
+
+def test_custom_media_api_profile_preview_and_reference_protection(tmp_path):
+    with _running_server(tmp_path) as server:
+        assert _http_request(server, "GET", "/media")[0] == 403
+        headers = _session_headers(server)
+        assert _http_request(
+            server, "POST", "/media", json.dumps({"name": "Custom 60", "width_mm": 60, "height_mm": 40}).encode(),
+            {"Content-Type": "application/json"},
+        )[0] == 403
+
+        payload = {"name": "Custom 60", "width_mm": 60, "height_mm": 40}
+        status, body, _ = _http_request(
+            server, "POST", "/media", json.dumps(payload).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        media = json.loads(body)
+        identifier = media["id"]
+        assert media["builtin"] is False
+
+        status, body, _ = _http_request(server, "GET", "/media", headers=headers)
+        assert status == 200
+        listed = next(item for item in json.loads(body)["media"] if item["id"] == identifier)
+        assert listed["in_use"] is False
+
+        printer = _save_printer(server, headers, "Custom media printer", 9100, identifier, dpi=300)
+        assert printer["media_width_mm"] == 60
+        assert printer["media_height_mm"] == 40
+        status, preview, response_headers = _http_request(
+            server, "POST", "/labels/preview",
+            json.dumps({"media_id": identifier, "elements": [
+                {"type": "text", "value": "CUSTOM", "x_mm": 1, "y_mm": 1, "width_mm": 30, "height_mm": 10},
+            ]}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        assert response_headers["Content-Type"].startswith("image/png")
+        with Image.open(io.BytesIO(preview)) as image:
+            assert image.size == (720, 480)
+
+        status, prepared = _prepare_label(
+            server, headers, printer["revision"],
+            [{"type": "text", "value": "CUSTOM", "x_mm": 1, "y_mm": 1, "width_mm": 30, "height_mm": 10}],
+        )
+        assert status == 201
+        assert prepared["printer"]["media_id"] == identifier
+        assert prepared["width_dots"] == 720
+        assert prepared["height_dots"] == 480
+
+        template_payload = _template_payload(media_id=identifier)
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(template_payload).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        template = json.loads(body)
+        status, template_job = _prepare_label(
+            server, headers, printer["revision"], {"template_id": template["id"]},
+        )
+        assert status == 201
+        assert template_job["printer"]["media_id"] == identifier
+        assert template_job["width_dots"] == 720
+
+        status, error, _ = _http_request(
+            server, "PUT", f"/media/{identifier}",
+            json.dumps({"name": "Changed", "width_mm": 61, "height_mm": 40}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 409
+        assert json.loads(error)["error_code"] == "error.media_in_use"
+        status, _, _ = _http_request(
+            server, "PUT", f"/media/{identifier}",
+            json.dumps({"name": "Renamed custom", "width_mm": 60, "height_mm": 40}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        status, error, _ = _http_request(server, "DELETE", f"/media/{identifier}", headers=headers)
+        assert status == 409
+        assert json.loads(error)["error_code"] == "error.media_in_use"
+
+        _save_printer(server, headers, "Built-in media printer", 9100, "40x25")
+        status, error, _ = _http_request(server, "DELETE", f"/media/{identifier}", headers=headers)
+        assert status == 409
+        assert json.loads(error)["error_code"] == "error.media_in_use"
+        status, _, _ = _http_request(server, "DELETE", f"/templates/{template['id']}", headers=headers)
+        assert status == 200
+        status, result, _ = _http_request(server, "DELETE", f"/media/{identifier}", headers=headers)
+        assert status == 200
+        assert json.loads(result) == {"deleted": True}
+
+
+def test_corrupt_template_with_legacy_media_id_does_not_block_unrelated_custom_media(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        status, body, _ = _http_request(
+            server, "POST", "/media", json.dumps({"name": "Custom 60", "width_mm": 60, "height_mm": 40}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        identifier = json.loads(body)["id"]
+
+        broken_id = str(uuid.uuid4())
+        broken_path = server.template_store.root / f"{broken_id}.json"
+        original = json.dumps({
+            "schema_version": 1,
+            "id": broken_id,
+            "name": 42,
+            "media_id": "58x43",
+            "elements": [],
+            "created_at": "2026-12-25T00:00:00Z",
+            "updated_at": "2026-12-25T00:00:00Z",
+        }).encode()
+        broken_path.write_bytes(original)
+
+        status, body, _ = _http_request(server, "GET", "/media", headers=headers)
+        assert status == 200
+        listed = next(item for item in json.loads(body)["media"] if item["id"] == identifier)
+        assert listed["in_use"] is False
+
+        status, body, _ = _http_request(
+            server, "PUT", f"/media/{identifier}",
+            json.dumps({"name": "Updated custom", "width_mm": 61, "height_mm": 40}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        status, body, _ = _http_request(server, "DELETE", f"/media/{identifier}", headers=headers)
+        assert status == 200
+        assert json.loads(body) == {"deleted": True}
+        assert broken_path.read_bytes() == original
+
+
+def test_corrupt_and_valid_template_references_block_only_their_custom_media(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        custom_media = []
+        for name, width in (("Profile media", 60), ("Template media", 62), ("Free media", 64)):
+            status, body, _ = _http_request(
+                server, "POST", "/media", json.dumps({
+                    "name": name, "width_mm": width, "height_mm": 40,
+                }).encode(),
+                {**headers, "Content-Type": "application/json"},
+            )
+            assert status == 201
+            custom_media.append(json.loads(body)["id"])
+        profile_media, template_media, free_media = custom_media
+
+        _save_printer(server, headers, "Custom media printer", 9100, profile_media)
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(
+                _template_payload(media_id=template_media),
+            ).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+
+        corrupt_id = str(uuid.uuid4())
+        corrupt_path = server.template_store.root / f"{corrupt_id}.json"
+        corrupt_path.write_text(json.dumps({
+            "schema_version": 1,
+            "id": corrupt_id,
+            "name": 42,
+            "media_id": profile_media,
+            "elements": [],
+            "created_at": "2026-12-25T00:00:00Z",
+            "updated_at": "2026-12-25T00:00:00Z",
+        }), encoding="utf-8")
+
+        status, body, _ = _http_request(server, "GET", "/media", headers=headers)
+        assert status == 200
+        listed = {item["id"]: item["in_use"] for item in json.loads(body)["media"]}
+        assert listed[profile_media] is True
+        assert listed[template_media] is True
+        assert listed[free_media] is False
+
+        for identifier in (profile_media, template_media):
+            status, body, _ = _http_request(
+                server, "PUT", f"/media/{identifier}",
+                json.dumps({"name": "Updated custom", "width_mm": 61, "height_mm": 40}).encode(),
+                {**headers, "Content-Type": "application/json"},
+            )
+            assert status == 409
+            assert json.loads(body)["error_code"] == "error.media_in_use"
+            status, body, _ = _http_request(
+                server, "DELETE", f"/media/{identifier}", headers=headers,
+            )
+            assert status == 409
+            assert json.loads(body)["error_code"] == "error.media_in_use"
+        status, body, _ = _http_request(server, "DELETE", f"/media/{free_media}", headers=headers)
+        assert status == 200
+        assert json.loads(body) == {"deleted": True}
+        assert corrupt_path.exists()
+
+
+def test_unparseable_template_fails_closed_for_custom_media_update_and_delete(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        identifiers = []
+        for name, width in (("Custom 60", 60), ("Custom 62", 62)):
+            status, body, _ = _http_request(
+                server, "POST", "/media", json.dumps({
+                    "name": name, "width_mm": width, "height_mm": 40,
+                }).encode(),
+                {**headers, "Content-Type": "application/json"},
+            )
+            assert status == 201
+            identifiers.append(json.loads(body)["id"])
+        corrupt_id = str(uuid.uuid4())
+        corrupt_path = server.template_store.root / f"{corrupt_id}.json"
+        corrupt_path.write_bytes(b"{broken")
+
+        status, body, _ = _http_request(server, "GET", "/media", headers=headers)
+        assert status == 200
+        listed = {item["id"]: item["in_use"] for item in json.loads(body)["media"]}
+        assert all(listed[identifier] is True for identifier in identifiers)
+
+        for identifier in identifiers:
+            status, body, _ = _http_request(
+                server, "PUT", f"/media/{identifier}",
+                json.dumps({"name": "Updated custom", "width_mm": 66, "height_mm": 40}).encode(),
+                {**headers, "Content-Type": "application/json"},
+            )
+            assert status == 409
+            assert json.loads(body)["error_code"] == "error.media_in_use"
+            status, body, _ = _http_request(server, "DELETE", f"/media/{identifier}", headers=headers)
+            assert status == 409
+            assert json.loads(body)["error_code"] == "error.media_in_use"
+        assert corrupt_path.read_bytes() == b"{broken"
+
+
+def test_custom_media_profile_survives_server_restart(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        status, body, _ = _http_request(
+            server, "POST", "/media", json.dumps({"name": "Persistent 72", "width_mm": 72, "height_mm": 36}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        media_id = json.loads(body)["id"]
+        _save_printer(server, headers, "Persistent printer", 9100, media_id, dpi=203)
+
+    with _running_server(tmp_path) as restarted:
+        assert restarted.profile is not None
+        assert restarted.profile.media_id == media_id
+        assert (restarted.profile.media_width_mm, restarted.profile.media_height_mm) == (72, 36)
+        assert (restarted.profile.width_dots, restarted.profile.height_dots) == (576, 288)
 
 
 def test_template_library_api_requires_csrf_and_supports_crud(tmp_path):
