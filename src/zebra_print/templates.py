@@ -274,6 +274,18 @@ class TemplateStore:
         return content
 
     @staticmethod
+    def _reject_overlaps(elements: list[dict[str, object]]) -> None:
+        for index, first in enumerate(elements):
+            for second in elements[index + 1:]:
+                if (
+                    first["x_mm"] < second["x_mm"] + second["width_mm"]
+                    and second["x_mm"] < first["x_mm"] + first["width_mm"]
+                    and first["y_mm"] < second["y_mm"] + second["height_mm"]
+                    and second["y_mm"] < first["y_mm"] + first["height_mm"]
+                ):
+                    raise LocalizedValueError("error.layout_overlap")
+
+    @staticmethod
     def _usage(directory_fd: int) -> tuple[int, int]:
         count = 0
         size = 0
@@ -336,6 +348,7 @@ class TemplateStore:
 
     def create(self, data: object) -> dict[str, object]:
         name, media_id, elements = self._validate_model(data)
+        self._reject_overlaps(elements)
         identifier = str(uuid.uuid4())
         timestamp = _now()
         record: dict[str, object] = {
@@ -359,6 +372,7 @@ class TemplateStore:
 
     def update(self, identifier: str, data: object) -> dict[str, object]:
         name, media_id, elements = self._validate_model(data)
+        self._reject_overlaps(elements)
         content: bytes
         with self._locked_directory() as directory_fd:
             existing = self._read_record(directory_fd, identifier)

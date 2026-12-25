@@ -27,7 +27,15 @@ from zebra_print.i18n import (
     translate,
 )
 from zebra_print.pdf import convert_pdf
-from zebra_print.profiles import MEDIA_PROFILES, PrinterProfile, config_path, load_profile, profile_from_data, save_profile
+from zebra_print.profiles import (
+    MEDIA_BY_ID,
+    MEDIA_PROFILES,
+    PrinterProfile,
+    config_path,
+    load_profile,
+    profile_from_data,
+    save_profile,
+)
 from zebra_print.templates import MAX_TEMPLATE_BYTES, TemplateStore, template_content_revision
 
 logger = logging.getLogger("zebra_print")
@@ -137,7 +145,7 @@ class PrintHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data: blob:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Connection", "close")
         if extra:
@@ -483,6 +491,15 @@ class PrintHandler(BaseHTTPRequestHandler):
                 return
             self._json(HTTPStatus.CREATED, template)
             return
+        if path == "/labels/preview":
+            if not self.server.upload_lock.acquire(blocking=False):
+                self._error(HTTPStatus.TOO_MANY_REQUESTS, "error.concurrent_job")
+                return
+            try:
+                self._create_label_preview()
+            finally:
+                self.server.upload_lock.release()
+            return
         if path == "/settings/language":
             data = self._json_body()
             language = data.get("language") if data is not None else object()
@@ -807,6 +824,43 @@ class PrintHandler(BaseHTTPRequestHandler):
             self._json(201, self._job_payload(job))
         finally:
             self.server.upload_lock.release()
+
+    def _create_label_preview(self) -> None:
+        data = self._json_body(MAX_TEMPLATE_BYTES)
+        if data is None or set(data) != {"media_id", "elements"}:
+            self._error(HTTPStatus.BAD_REQUEST, "error.layout_invalid", params={"max": 20})
+            return
+        media_id = data.get("media_id")
+        media = MEDIA_BY_ID.get(media_id) if isinstance(media_id, str) else None
+        if media is None:
+            self._error(HTTPStatus.BAD_REQUEST, "error.printer_media_invalid")
+            return
+        active_profile, _ = self.server.profile_snapshot()
+        dpi = active_profile.dpi if active_profile else 203
+        dots_per_mm = 8 if dpi == 203 else 12
+        profile = PrinterProfile(
+            identifier=active_profile.identifier if active_profile else "preview",
+            name=active_profile.name if active_profile else "Preview",
+            host=active_profile.host if active_profile else "127.0.0.1",
+            port=active_profile.port if active_profile else 9100,
+            dpi=dpi,
+            media_id=media.identifier,
+            media_width_mm=media.width_mm,
+            media_height_mm=media.height_mm,
+            width_dots=media.width_mm * dots_per_mm,
+            height_dots=media.height_mm * dots_per_mm,
+        )
+        try:
+            image, _ = render_label(data.get("elements"), profile)
+            self._send(HTTPStatus.OK, preview_bytes(image), "image/png")
+        except LocalizedValueError as exc:
+            self._error(HTTPStatus.BAD_REQUEST, exc.key, params=exc.params)
+        except (ValueError, OSError) as exc:
+            logger.warning("label preview failed error_type=%s", type(exc).__name__)
+            self._error(HTTPStatus.BAD_REQUEST, "error.label_render_failed")
+        except Exception:
+            logger.exception("unexpected label preview failure")
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "error.label_render_failed")
 
     def _prepare_job(self, token: str) -> None:
         length = self._content_length()

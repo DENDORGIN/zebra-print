@@ -33,6 +33,11 @@ test("home page separates accessible print and layout tabs", () => {
   assert.match(template, /id="ready-template-add"/);
   assert.match(template, /id="template-save-as"/);
   assert.match(template, /id="editor-center"[^>]*type="button"[^>]*data-i18n="editor\.center"/);
+  assert.match(template, /id="editor-preview-board"[^>]*role="img"/);
+  assert.match(template, /<img id="editor-preview-image" class="editor-preview-image" alt="" hidden>/);
+  assert.match(template, /id="editor-preview-status"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(stylesheet, /\.editor-preview-board \{[^}]*width: min\(100%,/);
+  assert.match(stylesheet, /\.editor-preview-elements \{ overflow: hidden;/);
   assert.match(stylesheet, /@media \(max-width: 360px\) \{\s*\.editor-toolbar \{ display: grid; grid-template-columns: minmax\(0, 1fr\); \}\s*\.editor-toolbar button \{ width: 100%; \}/);
   assert.doesNotMatch(template, /id="editor-prepare"/);
 });
@@ -42,9 +47,10 @@ const MEDIA_DIMENSIONS = {
   "57x43": [57, 43], "50x30": [50, 30],
 };
 
-async function fixture(existingSessionStorage = null, savedTemplates = []) {
+async function fixture(existingSessionStorage = null, savedTemplates = [], {deferPreview = false} = {}) {
   const elements = new Map();
   const requests = [];
+  const previewRequests = [];
   const templates = savedTemplates;
   const printer = {
     name: "Synthetic receiver", host: "127.0.0.1", port: 19010, dpi: 203,
@@ -63,6 +69,7 @@ async function fixture(existingSessionStorage = null, savedTemplates = []) {
     return {
       selector, textContent: "", firstElementChild: {textContent: ""}, events: {}, files: [], children: [], attributes: {},
       content: selector.includes("printer-revision") ? "a" : "test-csrf", value: "", hidden: false, disabled: false,
+      style: {setProperty(name, value) { this[name] = value; }},
       isConnected: true,
       classList: {add() {}, remove() {}},
       querySelector(query) {
@@ -83,6 +90,7 @@ async function fixture(existingSessionStorage = null, savedTemplates = []) {
         };
       },
       setAttribute(name, value) { this.attributes[name] = value; },
+      removeAttribute(name) { delete this.attributes[name]; if (name === "src") this.src = ""; },
       getAttribute(name) { return this.attributes[name] ?? (name === "aria-expanded" ? "false" : null); },
       focus() { activeElement = this; },
       showModal() { this.open = true; this.showCount = (this.showCount || 0) + 1; },
@@ -127,6 +135,10 @@ async function fixture(existingSessionStorage = null, savedTemplates = []) {
     queueMicrotask,
     setTimeout,
     clearTimeout,
+    URL: {
+      createObjectURL: () => "blob:editor-preview-" + (previewRequests.length),
+      revokeObjectURL() {},
+    },
     crypto: webcrypto,
     FormData: function() {
       return {get: (name) => ({
@@ -134,6 +146,20 @@ async function fixture(existingSessionStorage = null, savedTemplates = []) {
       })[name]};
     },
     fetch(url, options = {}) {
+      if (url === "/labels/preview") {
+        const request = {url, method: options.method, body: options.body, headers: options.headers || {}};
+        previewRequests.push(request);
+        if (deferPreview) {
+          return new Promise((resolve) => {
+            request.respond = (image = {}, status = 200) => resolve({
+              ok: status >= 200 && status < 300,
+              blob: async () => image,
+              json: async () => image,
+            });
+          });
+        }
+        return Promise.resolve({ok: true, blob: async () => ({})});
+      }
       if (url.startsWith("/i18n/")) {
         const language = path.basename(url, ".json");
         const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, "../src/zebra_print/static/i18n", language + ".json"), "utf8"));
@@ -182,7 +208,7 @@ async function fixture(existingSessionStorage = null, savedTemplates = []) {
   const remove = () => element("#remove-file").events.click();
   const prepared = (id, type = "zpl", pages = 1) => ({id, pages, type, printer, width_dots: 800, height_dots: 1200, dpi: 203});
   return {
-    element, button, input, choose, chooseFiles, remove, prepared, requests, document, sessionStorage,
+    element, button, input, choose, chooseFiles, remove, prepared, requests, previewRequests, document, sessionStorage,
     printer,
     dialog: element("#confirmation-dialog"),
     cancelConfirmation: element("#confirmation-cancel"),
@@ -797,6 +823,83 @@ test("accessible workflow tabs preserve the file queue and unsaved editor draft"
   assert.equal(ui.element("#editor-elements").children[0].children[1].children[1].value, "synthetic-qr-123");
   assert.equal(ui.element("#template-name").value, "Draft QR");
   assert.equal(ui.requests.some((request) => ["/labels", "/batches"].includes(request.url)), false);
+});
+
+test("editor preview debounces, ignores stale responses, marks invalid geometry, and blocks overlaps", async () => {
+  const ui = await fixture(null, [], {deferPreview: true});
+  ui.element("#editor-add-text").events.click();
+  const first = ui.element("#editor-elements").children[0];
+  const value = first.children[1].children[1];
+  value.value = "first-state";
+  value.events.input();
+  value.value = "latest-state";
+  value.events.input();
+  ui.element("#template-name").value = "Preview fixture";
+  ui.element("#template-name").events.input();
+  await new Promise((resolve) => setTimeout(resolve, 180));
+
+  assert.equal(ui.previewRequests.length, 1);
+  const firstRequest = ui.previewRequests[0];
+  assert.deepEqual(JSON.parse(firstRequest.body), {
+    media_id: "40x25",
+    elements: [{type: "text", value: "latest-state", x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 8}],
+  });
+  assert.equal(firstRequest.headers["X-CSRF-Token"], "test-csrf");
+
+  value.value = "newest-state";
+  value.events.input();
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.equal(ui.previewRequests.length, 2);
+  const newestRequest = ui.previewRequests[1];
+  newestRequest.respond({newest: true});
+  await nextTurn();
+  firstRequest.respond({stale: true});
+  await nextTurn();
+  assert.equal(ui.element("#editor-preview-image").hidden, false);
+  assert.equal(ui.element("#editor-preview-image").src, "blob:editor-preview-2");
+
+  value.value = "";
+  value.events.input();
+  assert.equal(ui.element("#editor-preview-image").hidden, true);
+  assert.match(ui.element("#editor-preview-status").textContent, /коректні додатні розміри/);
+  value.value = "newest-state";
+  value.events.input();
+
+  const x = first.children[2].children[0].children[1];
+  const y = first.children[2].children[1].children[1];
+  for (const [field, outsideValue] of [[x, "-1"], [x, "21"], [y, "-1"], [y, "18"]]) {
+    field.value = outsideValue;
+    field.events.input();
+    assert.equal(ui.element("#editor-preview-image").hidden, true);
+    assert.match(ui.element("#editor-preview-elements").children[0].className, /is-outside/);
+    assert.match(ui.element("#editor-preview-status").textContent, /виходять за межі/);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.equal(ui.previewRequests.length, 2);
+
+  x.value = "2";
+  y.value = "2";
+  x.events.input();
+  y.events.input();
+  ui.element("#editor-add-qr").events.click();
+  assert.match(ui.element("#editor-preview-elements").children[0].className, /is-overlap/);
+  assert.match(ui.element("#editor-preview-elements").children[1].className, /is-overlap/);
+  assert.equal(ui.element("#template-save").disabled, true);
+  assert.equal(ui.element("#template-save-as").disabled, true);
+  assert.match(ui.element("#editor-preview-status").textContent, /перекриваються/);
+  ui.element("#template-save").events.click();
+  assert.equal(ui.requests.some((request) => request.url === "/templates" && request.method === "POST"), false);
+
+  const second = ui.element("#editor-elements").children[1];
+  const secondX = second.children[2].children[0].children[1];
+  const secondWidth = second.children[2].children[2].children[1];
+  secondX.value = "22";
+  secondWidth.value = "18";
+  secondX.events.input();
+  secondWidth.events.input();
+  assert.doesNotMatch(ui.element("#editor-preview-elements").children[0].className, /is-overlap/);
+  assert.doesNotMatch(ui.element("#editor-preview-elements").children[1].className, /is-overlap/);
+  assert.equal(ui.element("#template-save").disabled, false);
 });
 
 test("centering independently aligns every editor element to the selected media", async () => {

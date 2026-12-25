@@ -59,6 +59,10 @@
   const saveButton = settings.querySelector('button[type="submit"]');
   const editorElementsNode = document.querySelector("#editor-elements");
   const editorEmpty = document.querySelector("#editor-empty");
+  const editorPreviewBoard = document.querySelector("#editor-preview-board");
+  const editorPreviewImage = document.querySelector("#editor-preview-image");
+  const editorPreviewElements = document.querySelector("#editor-preview-elements");
+  const editorPreviewStatus = document.querySelector("#editor-preview-status");
   const languageSelect = document.querySelector("#language-select");
   let selectedFile = null;
   let activeJob = null;
@@ -82,6 +86,9 @@
   let nextEditorElementId = 1;
   let editorRevision = 0;
   let editorDirty = false;
+  let editorPreviewTimer = null;
+  let editorPreviewRevision = 0;
+  let editorPreviewObjectUrl = null;
   let openTemplateId = null;
   let libraryTemplates = [];
   const templateStatusStates = new Map();
@@ -292,6 +299,45 @@
   const showError = (error) => showStatus(
     error.errorCode || "error.request_not_completed", "error", error.errorParams || {},
   );
+  const editorLayoutState = () => {
+    const option = editorMediaSelect.selectedOptions?.[0];
+    const mediaWidth = Number(option?.dataset?.widthMm);
+    const mediaHeight = Number(option?.dataset?.heightMm);
+    const validMedia = Number.isFinite(mediaWidth) && Number.isFinite(mediaHeight)
+      && mediaWidth > 0 && mediaHeight > 0;
+    const elements = editorElements.map((item, index) => {
+      const raw = [item.x.value, item.y.value, item.width.value, item.height.value];
+      const values = raw.map(Number);
+      const validNumbers = raw.every((value) => String(value).trim() !== "")
+        && values.every(Number.isFinite);
+      const [x, y, width, height] = values;
+      const validGeometry = validNumbers && width > 0 && height > 0
+        && Number.isFinite(x + width) && Number.isFinite(y + height);
+      return {
+        item, index, values, validGeometry,
+        invalid: !validMedia || !validGeometry || !item.value.value,
+        outside: validMedia && validGeometry
+          && (x < 0 || y < 0 || x + width > mediaWidth || y + height > mediaHeight),
+      };
+    });
+    const overlaps = new Set();
+    for (let firstIndex = 0; firstIndex < elements.length; firstIndex += 1) {
+      const first = elements[firstIndex];
+      if (!first.validGeometry) continue;
+      const [firstX, firstY, firstWidth, firstHeight] = first.values;
+      for (let secondIndex = firstIndex + 1; secondIndex < elements.length; secondIndex += 1) {
+        const second = elements[secondIndex];
+        if (!second.validGeometry) continue;
+        const [secondX, secondY, secondWidth, secondHeight] = second.values;
+        if (firstX < secondX + secondWidth && secondX < firstX + firstWidth
+          && firstY < secondY + secondHeight && secondY < firstY + firstHeight) {
+          overlaps.add(first.item);
+          overlaps.add(second.item);
+        }
+      }
+    }
+    return {mediaWidth, mediaHeight, validMedia, elements, overlaps};
+  };
   const refreshControls = () => {
     const batchSending = batchState?.state === "sending";
     const pending = batchState?.items?.some((item) => item.sent + item.skipped < item.copies && !item.unknown) || false;
@@ -336,8 +382,9 @@
       || Boolean(batchId && !completedBatch) || !readyTemplateSelect.value || (!completedBatch && queueItems.length >= 10);
     templateNewButton.disabled = saving || preparing || sending || confirming;
     templateOpenButton.disabled = saving || preparing || sending || confirming || !librarySelect.value;
-    templateSaveButton.disabled = saving || preparing || sending || confirming || !templateNameInput.value.trim();
-    templateSaveAsButton.disabled = saving || preparing || sending || confirming || !templateNameInput.value.trim();
+    const overlaps = editorLayoutState().overlaps.size > 0;
+    templateSaveButton.disabled = saving || preparing || sending || confirming || overlaps || !templateNameInput.value.trim();
+    templateSaveAsButton.disabled = saving || preparing || sending || confirming || overlaps || !templateNameInput.value.trim();
     templateDeleteButton.disabled = saving || preparing || sending || confirming || !librarySelect.value;
     templateNameInput.disabled = saving || preparing || sending || confirming;
     editorMediaSelect.disabled = saving || preparing || sending || confirming;
@@ -470,6 +517,123 @@
     });
     editorEmpty.hidden = editorElements.length > 0;
   };
+  const setEditorPreviewStatus = (messages, kind = "") => {
+    editorPreviewStatus.textContent = messages.join(" ");
+    editorPreviewStatus.className = "status editor-preview-status " + kind;
+  };
+  const clearEditorPreviewImage = () => {
+    editorPreviewImage.hidden = true;
+    editorPreviewImage.removeAttribute("src");
+    if (editorPreviewObjectUrl) {
+      URL.revokeObjectURL(editorPreviewObjectUrl);
+      editorPreviewObjectUrl = null;
+    }
+  };
+  const updateEditorPreview = () => {
+    const revision = ++editorPreviewRevision;
+    if (editorPreviewTimer !== null) clearTimeout(editorPreviewTimer);
+    editorPreviewTimer = null;
+    clearEditorPreviewImage();
+    const state = editorLayoutState();
+    if (state.validMedia) {
+      editorPreviewBoard.style.setProperty("--editor-preview-aspect", String(state.mediaWidth / state.mediaHeight));
+    }
+    const elementCount = state.elements.length;
+    editorPreviewBoard.setAttribute("aria-label", elementCount
+      ? t("editor.preview_description", {
+        width: formatNumber(state.mediaWidth, {maximumFractionDigits: 1}),
+        height: formatNumber(state.mediaHeight, {maximumFractionDigits: 1}),
+        count: formatNumber(elementCount),
+      })
+      : t("editor.preview_empty"));
+
+    const clip = (value, edge) => Math.max(0, Math.min(edge, value));
+    editorPreviewElements.replaceChildren(...state.elements.map((entry) => {
+      const box = document.createElement("div");
+      const [x, y, width, height] = entry.validGeometry ? entry.values : [0, 0, 10, 5];
+      const safeWidth = Number.isFinite(width) && width > 0 ? width : 1;
+      const safeHeight = Number.isFinite(height) && height > 0 ? height : 1;
+      const clippedLeft = state.validMedia ? clip(x, state.mediaWidth) : 0;
+      const clippedTop = state.validMedia ? clip(y, state.mediaHeight) : 0;
+      const clippedRight = state.validMedia ? clip(x + safeWidth, state.mediaWidth) : 0;
+      const clippedBottom = state.validMedia ? clip(y + safeHeight, state.mediaHeight) : 0;
+      const left = state.validMedia ? clippedLeft / state.mediaWidth * 100 : 0;
+      const top = state.validMedia ? clippedTop / state.mediaHeight * 100 : 0;
+      const boxWidth = state.validMedia
+        ? Math.max(1, (clippedRight - clippedLeft) / state.mediaWidth * 100) : 5;
+      const boxHeight = state.validMedia
+        ? Math.max(1, (clippedBottom - clippedTop) / state.mediaHeight * 100) : 5;
+      box.className = "editor-preview-element";
+      if (state.overlaps.has(entry.item)) box.className += " is-overlap";
+      if (entry.outside) box.className += " is-outside";
+      if (entry.invalid) box.className += " is-invalid";
+      box.setAttribute("data-number", formatNumber(entry.index + 1));
+      box.style.left = left + "%";
+      box.style.top = top + "%";
+      box.style.width = boxWidth + "%";
+      box.style.height = boxHeight + "%";
+      return box;
+    }));
+
+    const numbers = (entries) => entries.map((entry) => formatNumber(entry.index + 1)).join(", ");
+    const warnings = [];
+    const invalid = state.elements.filter((entry) => entry.invalid);
+    const outside = state.elements.filter((entry) => entry.outside);
+    if (invalid.length) warnings.push(t("editor.preview_invalid", {elements: numbers(invalid)}));
+    if (outside.length) warnings.push(t("editor.preview_outside", {elements: numbers(outside)}));
+    const overlapEntries = state.elements.filter((entry) => state.overlaps.has(entry.item));
+    if (overlapEntries.length) warnings.push(t("editor.preview_overlap", {elements: numbers(overlapEntries)}));
+    if (!elementCount) {
+      setEditorPreviewStatus([t("editor.preview_empty")]);
+      refreshControls();
+      return;
+    }
+    if (invalid.length || outside.length) {
+      setEditorPreviewStatus(warnings, "error");
+      refreshControls();
+      return;
+    }
+    setEditorPreviewStatus([...warnings, t("editor.preview_pending")], warnings.length ? "error" : "");
+    const elements = state.elements.map(({item}) => ({
+      type: item.type,
+      value: item.value.value,
+      x_mm: Number(item.x.value),
+      y_mm: Number(item.y.value),
+      width_mm: Number(item.width.value),
+      height_mm: Number(item.height.value),
+    }));
+    const mediaId = editorMediaSelect.value;
+    editorPreviewTimer = setTimeout(async () => {
+      try {
+        const response = await fetch("/labels/preview", {
+          method: "POST",
+          headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+          body: JSON.stringify({media_id: mediaId, elements}),
+          cache: "no-store",
+        });
+        if (!response.ok) {
+          let payload = {};
+          try { payload = await response.json(); } catch (_) {}
+          const error = new Error(payload.error || t("error.request_not_completed"));
+          error.errorCode = payload.error_code;
+          error.errorParams = payload.error_params || {};
+          throw error;
+        }
+        const image = await response.blob();
+        if (revision !== editorPreviewRevision) return;
+        editorPreviewObjectUrl = URL.createObjectURL(image);
+        editorPreviewImage.src = editorPreviewObjectUrl;
+        editorPreviewImage.hidden = false;
+        setEditorPreviewStatus([...warnings, ...(warnings.length ? [] : [t("editor.preview_ready")])], warnings.length ? "error" : "success");
+      } catch (error) {
+        if (revision !== editorPreviewRevision) return;
+        setEditorPreviewStatus([...warnings, t(error.errorCode || "error.request_not_completed", error.errorParams || {})], "error");
+      } finally {
+        if (revision === editorPreviewRevision) editorPreviewTimer = null;
+      }
+    }, 140);
+    refreshControls();
+  };
   const invalidateDesignedJob = () => {
     editorRevision += 1;
     if (activeJob?.type === "label") clearJob();
@@ -478,6 +642,7 @@
   const markEditorChanged = () => {
     editorDirty = true;
     invalidateDesignedJob();
+    updateEditorPreview();
   };
   const centerEditorElements = () => {
     if (!editorElements.length) {
@@ -616,6 +781,7 @@
     openTemplateId = template.id;
     editorDirty = false;
     invalidateDesignedJob();
+    updateEditorPreview();
   };
   const confirmDiscardEditor = async () => {
     if (!editorDirty) return true;
@@ -660,11 +826,21 @@
     openTemplateId = null;
     editorDirty = false;
     invalidateDesignedJob();
+    updateEditorPreview();
     setTemplateStatus(templateStatus, "templates.new_started");
     templateNameInput.focus();
   };
   const saveTemplate = async (asCopy = false) => {
     const model = editorModel();
+    const overlaps = editorLayoutState().overlaps;
+    if (overlaps.size) {
+      const affected = editorElements
+        .map((item, index) => overlaps.has(item) ? formatNumber(index + 1) : null)
+        .filter(Boolean)
+        .join(", ");
+      setTemplateStatus(templateStatus, "editor.preview_overlap", "error", {elements: affected});
+      return;
+    }
     if (!model.name) {
       setTemplateStatus(templateStatus, "templates.name_required", "error");
       templateNameInput.focus();
@@ -1036,7 +1212,10 @@
   templateSaveButton.addEventListener("click", () => saveTemplate(false));
   templateSaveAsButton.addEventListener("click", () => saveTemplate(true));
   templateDeleteButton.addEventListener("click", deleteSelectedTemplate);
-  templateNameInput.addEventListener("input", markEditorChanged);
+  templateNameInput.addEventListener("input", () => {
+    editorDirty = true;
+    invalidateDesignedJob();
+  });
   editorMediaSelect.addEventListener("change", markEditorChanged);
   settings.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1067,6 +1246,7 @@
         renderQueue();
       }
       applyPrinter(saved.printer);
+      updateEditorPreview();
       showStatus(changed && selectedFile
         ? "status.profile_saved_prepare"
         : "status.profile_saved", "success", {
@@ -1615,6 +1795,7 @@
       updateTemplateSelects();
       rerenderTemplateStatuses();
       updateEditorLabels();
+      updateEditorPreview();
       if (selectedFile) document.querySelector("#file-size").textContent = sizeText(selectedFile.size);
       if (previewJob) renderPreview(previewJob);
       renderQueue();
@@ -1630,6 +1811,7 @@
   });
 
   applyTranslations();
+  updateEditorPreview();
   buttonText(buttonState.key, buttonState.params);
   renderQueue();
   refreshControls();

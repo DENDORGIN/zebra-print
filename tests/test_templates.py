@@ -107,6 +107,27 @@ def test_empty_templates_are_rejected_but_legacy_empty_drafts_remain_editable(tm
     assert repaired["elements"] == _layout()["elements"]
 
 
+def test_templates_reject_overlaps_but_allow_touching_edges(tmp_path):
+    store = TemplateStore(tmp_path / "templates")
+    valid = store.create(_layout())
+    overlapping = _layout("Overlapping layout")
+    overlapping["elements"].append({
+        "type": "text", "value": "SECOND", "x_mm": 21, "y_mm": 2,
+        "width_mm": 10, "height_mm": 8,
+    })
+
+    _expect_error("layout_overlap", lambda: store.create(overlapping))
+    _expect_error("layout_overlap", lambda: store.update(valid["id"], overlapping))
+    assert store.get(valid["id"]) == valid
+
+    touching = _layout("Touching layout")
+    touching["elements"].append({
+        "type": "text", "value": "SECOND", "x_mm": 22, "y_mm": 2,
+        "width_mm": 10, "height_mm": 8,
+    })
+    assert len(store.create(touching)["elements"]) == 2
+
+
 def test_template_library_total_size_limit(tmp_path, monkeypatch):
     import zebra_print.templates as templates_module
 

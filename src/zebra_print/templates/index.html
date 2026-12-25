@@ -94,6 +94,14 @@
         <button id="editor-add-code128" class="secondary-button" type="button" data-i18n="editor.add_code128">__I18N_editor.add_code128__</button>
         <button id="editor-center" class="secondary-button" type="button" data-i18n="editor.center">__I18N_editor.center__</button>
       </div>
+      <section class="editor-preview" aria-labelledby="editor-preview-heading">
+        <h3 id="editor-preview-heading" data-i18n="editor.preview_heading">__I18N_editor.preview_heading__</h3>
+        <div id="editor-preview-board" class="editor-preview-board" role="img" aria-label="__I18N_editor.preview_empty__" data-i18n-aria-label="editor.preview_empty">
+          <img id="editor-preview-image" class="editor-preview-image" alt="" hidden>
+          <div id="editor-preview-elements" class="editor-preview-elements" aria-hidden="true"></div>
+        </div>
+        <p id="editor-preview-status" class="status editor-preview-status" role="status" aria-live="polite"></p>
+      </section>
       <p id="editor-empty" class="editor-empty" data-i18n="editor.empty">__I18N_editor.empty__</p>
       <div id="editor-elements" class="editor-elements"></div>
     </section>

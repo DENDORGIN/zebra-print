@@ -18,7 +18,7 @@ from zebra_print.app import LocalPrintServer
 from zebra_print.i18n import LocalizedValueError
 from zebra_print.jobs import JOB_TTL
 from zebra_print.label_editor import render_label
-from zebra_print.profiles import MEDIA_PROFILES
+from zebra_print.profiles import MEDIA_PROFILES, profile_from_data
 from zebra_print.transport import ConnectionFailed
 
 
@@ -189,6 +189,61 @@ def test_template_api_rejects_empty_models_and_keeps_legacy_drafts_non_printable
         assert error["error_code"] == "error.layout_invalid"
 
 
+def test_template_api_rejects_overlaps_on_create_and_update(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        payload = _template_payload()
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(payload).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        template = json.loads(body)
+
+        overlapping = _template_payload("Overlapping layout")
+        overlapping["elements"].append({
+            "type": "text", "value": "SECOND", "x_mm": 21, "y_mm": 2,
+            "width_mm": 10, "height_mm": 8,
+        })
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(overlapping).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 400
+        assert json.loads(body)["error_code"] == "error.layout_overlap"
+
+        status, body, _ = _http_request(
+            server, "PUT", f"/templates/{template['id']}", json.dumps(overlapping).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 400
+        assert json.loads(body)["error_code"] == "error.layout_overlap"
+        assert server.template_store.get(template["id"]) == template
+
+
+def test_legacy_overlapping_template_remains_printable(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        template = server.template_store.create(_template_payload())
+        path = server.template_store.root / f"{template['id']}.json"
+        legacy = json.loads(path.read_text(encoding="utf-8"))
+        legacy["elements"].append({
+            "type": "text", "value": "SECOND", "x_mm": 3, "y_mm": 3,
+            "width_mm": 10, "height_mm": 6,
+        })
+        path.write_text(json.dumps(legacy), encoding="utf-8")
+        printer = _save_printer(server, headers, "Fixture", 9100, "40x25")
+
+        status, opened, _ = _http_request(
+            server, "GET", f"/templates/{template['id']}", headers=headers,
+        )
+        assert status == 200
+        assert len(json.loads(opened)["elements"]) == 2
+        status, job = _prepare_label(server, headers, printer["revision"], {"template_id": template["id"]})
+        assert status == 201
+        assert job["type"] == "label"
+
+
 def test_saved_template_preparation_checks_media_and_returns_normal_preview_job(tmp_path):
     with _running_server(tmp_path) as server:
         headers = _session_headers(server)
@@ -216,6 +271,75 @@ def test_saved_template_preparation_checks_media_and_returns_normal_preview_job(
         assert preview_status == 200
         assert response_headers["Content-Type"] == "image/png"
         assert Image.open(io.BytesIO(preview)).size == (320, 200)
+
+
+def test_live_label_preview_is_csrf_protected_and_has_no_job_side_effects(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        elements = [{
+            "type": "text", "value": "PREVIEW-42", "x_mm": 2, "y_mm": 2,
+            "width_mm": 20, "height_mm": 8,
+        }]
+        payload = {"media_id": "40x25", "elements": elements}
+        body = json.dumps(payload).encode()
+        status, _, _ = _http_request(
+            server, "POST", "/labels/preview", body, {"Content-Type": "application/json"},
+        )
+        assert status == 403
+
+        status, preview, response_headers = _http_request(
+            server, "POST", "/labels/preview", body,
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        assert response_headers["Content-Type"] == "image/png"
+        assert response_headers["Cache-Control"] == "no-store"
+        assert "img-src 'self' data: blob:" in response_headers["Content-Security-Policy"]
+        assert Image.open(io.BytesIO(preview)).size == (320, 200)
+        assert server.profile_snapshot()[0] is None
+        assert server.job_store.jobs == {}
+        assert server.template_store.list_templates() == ([], [])
+
+        _save_printer(server, headers, "Fixture", 9100, "57x43", dpi=300)
+        profile_before, _ = server.profile_snapshot()
+        status, preview, _ = _http_request(
+            server, "POST", "/labels/preview", body,
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        actual = Image.open(io.BytesIO(preview))
+        expected_profile = profile_from_data({
+            "name": "Fixture", "host": "127.0.0.1", "port": 9100,
+            "dpi": 300, "media_id": "40x25",
+        })
+        expected, _ = render_label(elements, expected_profile)
+        assert actual.size == (480, 300)
+        assert actual.convert("1").tobytes() == expected.convert("1").tobytes()
+        assert server.profile_snapshot()[0] == profile_before
+        assert server.job_store.jobs == {}
+        assert server.template_store.list_templates() == ([], [])
+
+        assert server.upload_lock.acquire(blocking=False)
+        try:
+            status, body, _ = _http_request(
+                server, "POST", "/labels/preview", json.dumps(payload).encode(),
+                {**headers, "Content-Type": "application/json"},
+            )
+        finally:
+            server.upload_lock.release()
+        assert status == 429
+        assert json.loads(body)["error_code"] == "error.concurrent_job"
+        assert server.job_store.jobs == {}
+
+        outside = [{**elements[0], "x_mm": 25}]
+        status, body, _ = _http_request(
+            server, "POST", "/labels/preview",
+            json.dumps({"media_id": "40x25", "elements": outside}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 400
+        assert json.loads(body)["error_code"] == "error.layout_bounds"
+        assert server.job_store.jobs == {}
 
 
 def test_saved_template_batch_transfers_generated_bytes_to_tcp_emulator(tmp_path):
