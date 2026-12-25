@@ -30,6 +30,7 @@
   const confirmationDialog = document.querySelector("#confirmation-dialog");
   const confirmationTitle = document.querySelector("#confirmation-title");
   const confirmationDescription = document.querySelector("#confirmation-description");
+  const confirmationDetails = document.querySelector("#confirmation-details");
   const confirmationFile = document.querySelector("#confirmation-file");
   const confirmationCancel = document.querySelector("#confirmation-cancel");
   const confirmationAccept = document.querySelector("#confirmation-accept");
@@ -122,16 +123,36 @@
     if (!confirmationState) return;
     confirmationTitle.textContent = t(confirmationState.titleKey);
     confirmationDescription.textContent = t(confirmationState.descriptionKey, confirmationState.descriptionParams);
+    confirmationDetails.replaceChildren();
+    confirmationDetails.hidden = !confirmationState.details?.length;
+    if (confirmationState.details?.length) {
+      const table = document.createElement("table");
+      table.className = "confirmation-details-table";
+      const body = document.createElement("tbody");
+      confirmationState.details.forEach(({labelKey, value}) => {
+        const row = document.createElement("tr");
+        const label = document.createElement("th");
+        label.scope = "row";
+        label.textContent = t(labelKey);
+        const cell = document.createElement("td");
+        cell.textContent = value;
+        row.appendChild(label);
+        row.appendChild(cell);
+        body.appendChild(row);
+      });
+      table.appendChild(body);
+      confirmationDetails.appendChild(table);
+    }
     confirmationFile.textContent = confirmationState.fileName || "";
     confirmationFile.hidden = !confirmationState.fileName;
     confirmationCancel.textContent = t(confirmationState.cancelKey);
     confirmationAccept.textContent = t(confirmationState.acceptKey);
   };
-  const confirmAction = ({titleKey, descriptionKey, descriptionParams = {}, fileName, cancelKey, acceptKey}) => {
+  const confirmAction = ({titleKey, descriptionKey, descriptionParams = {}, details = [], fileName, cancelKey, acceptKey}) => {
     if (confirmationResolve) return Promise.resolve(false);
     confirmationOpener = document.activeElement === document.body ? null : document.activeElement;
     confirmationOpenerPanel = readyPanel.hidden ? templatesPanel : readyPanel;
-    confirmationState = {titleKey, descriptionKey, descriptionParams, fileName, cancelKey, acceptKey};
+    confirmationState = {titleKey, descriptionKey, descriptionParams, details, fileName, cancelKey, acceptKey};
     renderConfirmation();
     confirmationDialog.returnValue = "";
     const result = new Promise((resolve) => {
@@ -1846,14 +1867,13 @@
       return item.job?.printer && (!batchId || !progress
         || (!progress.unknown && progress.sent + progress.skipped < progress.copies));
     })?.job.printer;
-    const profileDetails = t("queue.confirm_profile", {
-      name: preparedPrinter?.name || document.querySelector("#printer-label").textContent,
-      host: preparedPrinter?.host || document.querySelector("#printer-address").textContent,
-      port: preparedPrinter?.port || settings.elements.namedItem("port").value,
-      dpi: preparedPrinter?.dpi || settings.elements.namedItem("dpi").value,
-      width: formatNumber(preparedPrinter?.media_width_mm || 100),
-      height: formatNumber(preparedPrinter?.media_height_mm || 150),
-    });
+    const counts = queueCounts();
+    const printerName = preparedPrinter?.name || document.querySelector("#printer-label").textContent;
+    const printerAddress = preparedPrinter?.host || document.querySelector("#printer-address").textContent;
+    const printerPort = preparedPrinter?.port || settings.elements.namedItem("port").value;
+    const printerDpi = preparedPrinter?.dpi || settings.elements.namedItem("dpi").value;
+    const mediaWidth = formatNumber(preparedPrinter?.media_width_mm || 100);
+    const mediaHeight = formatNumber(preparedPrinter?.media_height_mm || 150);
     confirming = true;
     refreshControls();
     let accepted = false;
@@ -1862,10 +1882,19 @@
         titleKey: "queue.confirm_title",
         descriptionKey: hasZpl ? "queue.confirm_zpl" : "queue.confirm_description",
         descriptionParams: {
-          width: formatNumber(preparedPrinter?.media_width_mm || 100),
-          height: formatNumber(preparedPrinter?.media_height_mm || 150),
+          width: mediaWidth,
+          height: mediaHeight,
         },
-        fileName: t("queue.summary", queueCounts()) + " · " + profileDetails,
+        details: [
+          {labelKey: "queue.confirm_positions", value: counts.items},
+          {labelKey: "queue.copies", value: counts.copies},
+          {labelKey: "queue.confirm_pdf_labels", value: counts.pdfLabels},
+          {labelKey: "queue.confirm_zpl_files", value: counts.zplFiles},
+          {labelKey: "printer.heading", value: printerName},
+          {labelKey: "printer.host", value: `${printerAddress}:${printerPort}`},
+          {labelKey: "printer.resolution", value: `${printerDpi} dpi`},
+          {labelKey: "printer.media", value: t("queue.confirm_media_value", {width: mediaWidth, height: mediaHeight})},
+        ],
         cancelKey: "modal.cancel",
         acceptKey: "modal.print",
       });

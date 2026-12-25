@@ -160,6 +160,12 @@ h1 { margin-bottom: 9px; font: 800 32px "Segoe UI", sans-serif; letter-spacing: 
 .confirmation-dialog::backdrop { background: #10182880; }
 .confirmation-dialog h2 { margin: 0 0 10px; font: 700 17px "Segoe UI", sans-serif; }
 .confirmation-dialog p { margin: 0; color: #596475; font-size: 12px; line-height: 1.55; }
+.confirmation-details { margin-top: 12px; }
+.confirmation-details-table { width: 100%; border-collapse: collapse; }
+.confirmation-details tr:not(:last-child) { border-bottom: 1px solid var(--line); }
+.confirmation-details th, .confirmation-details td { padding: 6px 7px; text-align: left; vertical-align: top; font-size: 11px; line-height: 1.4; }
+.confirmation-details th { width: 46%; color: #596475; font-weight: 600; }
+.confirmation-details td { color: var(--ink); font-weight: 700; overflow-wrap: anywhere; }
 .confirmation-dialog .confirmation-file { margin-top: 8px; overflow-wrap: anywhere; color: var(--ink); font-weight: 700; }
 .confirmation-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 23px; }
 .confirmation-actions button { width: auto; min-width: 105px; min-height: 40px; justify-content: center; padding: 0 12px; font-size: 11px; }

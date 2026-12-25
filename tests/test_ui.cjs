@@ -43,6 +43,8 @@ test("home page separates accessible print and layout tabs", () => {
   assert.match(stylesheet, /\.media-manager \{ display: grid;[^}]*border-top:/);
   assert.match(stylesheet, /\.media-dimensions \{ display: grid; grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
   assert.match(stylesheet, /\.secondary-button:disabled \{ cursor: not-allowed;/);
+  assert.match(stylesheet, /\.confirmation-details th, \.confirmation-details td \{/);
+  assert.match(template, /id="confirmation-details" class="confirmation-details" hidden/);
   assert.match(stylesheet, /\.editor-preview-board \{[^}]*width: min\(100%,/);
   assert.match(stylesheet, /\.editor-preview-elements \{ overflow: hidden;/);
   assert.match(stylesheet, /@media \(max-width: 360px\) \{\s*\.editor-toolbar \{ display: grid; grid-template-columns: minmax\(0, 1fr\); \}\s*\.editor-toolbar button \{ width: 100%; \}/);
@@ -479,7 +481,18 @@ test("mixed queue prepares sequentially, confirms summary, and starts in display
   const printing = ui.button.events.click();
   assert.equal(ui.dialog.open, true);
   assert.equal(ui.element("#confirmation-title").textContent, "Перевірте чергу друку");
-  assert.match(ui.element("#confirmation-file").textContent, /Synthetic receiver · 127\.0\.0\.1:19010 · 203 dpi · носій 100 × 150 мм/);
+  assert.equal(ui.element("#confirmation-file").hidden, true);
+  const detailRows = ui.element("#confirmation-details").children[0].children[0].children;
+  assert.deepEqual(detailRows.map((row) => row.children.map((cell) => cell.textContent)), [
+    ["Позицій у черзі", "2"],
+    ["Копії", "5"],
+    ["Відомо етикеток PDF", "4"],
+    ["Файлів ZPL (кількість етикеток невідома)", "1"],
+    ["Принтер", "Synthetic receiver"],
+    ["IP-адреса або ім’я в мережі", "127.0.0.1:19010"],
+    ["Роздільність", "203 dpi"],
+    ["Розмір носія", "100 × 150 мм"],
+  ]);
   ui.acceptConfirmation.events.click();
   await nextTurn();
   assert.equal(ui.requests[2].url, "/batches");
@@ -1350,7 +1363,8 @@ test("recovered template batches restore their source and actual printer media",
 
   const confirmation = ui.button.events.click();
   assert.equal(ui.dialog.open, true);
-  assert.match(ui.element("#confirmation-file").textContent, /50 × 30 мм/);
+  const confirmationRows = ui.element("#confirmation-details").children[0].children[0].children;
+  assert.equal(confirmationRows[7].children[1].textContent, "50 × 30 мм");
   assert.doesNotMatch(ui.element("#confirmation-description").textContent, /\{(?:width|height)\}/);
   ui.acceptConfirmation.events.click();
   await nextTurn();
@@ -1428,7 +1442,8 @@ test("completed saved-layout queues allow the next queue but lock during sending
   ui.requests[0].respond(ui.prepared("first-template-job", "label"), 201);
   await preparing;
   const printing = ui.button.events.click();
-  assert.match(ui.element("#confirmation-file").textContent, /50 × 30 мм/);
+  const confirmationRows = ui.element("#confirmation-details").children[0].children[0].children;
+  assert.equal(confirmationRows[7].children[1].textContent, "50 × 30 мм");
   assert.doesNotMatch(ui.element("#confirmation-description").textContent, /\{(?:width|height)\}/);
   ui.acceptConfirmation.events.click();
   await nextTurn();
@@ -1545,8 +1560,11 @@ test("queue confirmation uses the printer for unfinished items only", async () =
   await nextTurn();
 
   const confirmation = ui.button.events.click();
-  assert.match(ui.element("#confirmation-file").textContent, /Current printer.*300 dpi.*50 × 30 мм/);
-  assert.doesNotMatch(ui.element("#confirmation-file").textContent, /Previous printer|203 dpi|40 × 25 мм/);
+  const confirmationRows = ui.element("#confirmation-details").children[0].children[0].children;
+  assert.equal(confirmationRows[4].children[1].textContent, "Current printer");
+  assert.equal(confirmationRows[6].children[1].textContent, "300 dpi");
+  assert.equal(confirmationRows[7].children[1].textContent, "50 × 30 мм");
+  assert.equal(confirmationRows.some((row) => row.children[1].textContent.includes("Previous printer")), false);
   ui.cancelConfirmation.events.click();
   await confirmation;
 });
