@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import http.client
 import html
 import json
@@ -9,10 +10,15 @@ import threading
 import time
 from contextlib import contextmanager
 
+from PIL import Image
+
 from zebra_print import app as app_module
+from zebra_print import jobs as jobs_module
 from zebra_print.app import LocalPrintServer
 from zebra_print.i18n import LocalizedValueError
 from zebra_print.jobs import JOB_TTL
+from zebra_print.label_editor import render_label
+from zebra_print.profiles import MEDIA_PROFILES
 from zebra_print.transport import ConnectionFailed
 
 
@@ -46,10 +52,12 @@ def _session_headers(server):
     return {"Cookie": cookie, "Origin": f"http://127.0.0.1:{server.server_port}", "X-CSRF-Token": csrf}
 
 
-def _save_printer(server, headers, name, port):
+def _save_printer(server, headers, name, port, media_id="100x150", dpi=203):
     status, body, _ = _http_request(
         server, "POST", "/settings/printer",
-        json.dumps({"name": name, "host": "127.0.0.1", "port": port, "dpi": 203}).encode(),
+        json.dumps({
+            "name": name, "host": "127.0.0.1", "port": port, "dpi": dpi, "media_id": media_id,
+        }).encode(),
         {**headers, "Content-Type": "application/json"},
     )
     assert status == 200
@@ -63,6 +71,374 @@ def _upload(server, headers, revision, payload=b"^XA^XZ"):
          "X-Printer-Revision": revision},
     )
     return status, json.loads(body)
+
+
+def _prepare_label(server, headers, revision, elements):
+    payload = elements if isinstance(elements, dict) and "template_id" in elements else {"elements": elements}
+    status, body, _ = _http_request(
+        server, "POST", "/labels", json.dumps(payload).encode(),
+        {**headers, "Content-Type": "application/json", "X-Printer-Revision": revision},
+    )
+    return status, json.loads(body)
+
+
+def _template_payload(name="Synthetic layout", media_id="40x25"):
+    return {
+        "name": name,
+        "media_id": media_id,
+        "elements": [
+            {"type": "text", "value": "DEMO-42", "x_mm": 2, "y_mm": 2, "width_mm": 20, "height_mm": 8}
+        ],
+    }
+
+
+def test_template_library_api_requires_csrf_and_supports_crud(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        payload = _template_payload()
+        status, _, _ = _http_request(
+            server, "POST", "/templates", json.dumps(payload).encode(),
+            {"Content-Type": "application/json"},
+        )
+        assert status == 403
+        assert _http_request(server, "GET", "/templates")[0] == 403
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(payload).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        created = json.loads(body)
+        assert created["name"] == payload["name"]
+        assert server.template_store.root == tmp_path / "templates"
+        assert not (tmp_path / "jobs" / "templates").exists()
+        assert server.profile_snapshot()[0] is None
+        assert not any(path.is_dir() for path in (tmp_path / "jobs").iterdir())
+
+        status, body, _ = _http_request(server, "GET", "/templates", headers=headers)
+        assert status == 200
+        assert json.loads(body)["templates"] == [{
+            "id": created["id"], "name": payload["name"], "media_id": "40x25",
+            "updated_at": created["updated_at"], "printable": True,
+        }]
+
+        status, body, _ = _http_request(server, "GET", f"/templates/{created['id']}", headers=headers)
+        assert status == 200
+        assert json.loads(body) == created
+
+        updated_payload = _template_payload("Renamed layout")
+        status, body, _ = _http_request(
+            server, "PUT", f"/templates/{created['id']}", json.dumps(updated_payload).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        updated = json.loads(body)
+        assert updated["id"] == created["id"]
+        assert updated["name"] == "Renamed layout"
+
+        status, body, _ = _http_request(
+            server, "DELETE", f"/templates/{created['id']}", headers={**headers, "X-CSRF-Token": "wrong"},
+        )
+        assert status == 403
+        status, body, _ = _http_request(server, "DELETE", f"/templates/{created['id']}", headers=headers)
+        assert status == 200
+        assert json.loads(body) == {"deleted": True}
+
+
+def test_template_api_rejects_empty_models_and_keeps_legacy_drafts_non_printable(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        printer = _save_printer(server, headers, "Fixture", 9100, "40x25")
+        payload = _template_payload()
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(payload).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        template = json.loads(body)
+
+        empty = {**payload, "elements": []}
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(empty).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 400
+        error = json.loads(body)
+        assert error["error_code"] == "error.layout_invalid"
+        status, body, _ = _http_request(
+            server, "PUT", f"/templates/{template['id']}", json.dumps(empty).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 400
+        error = json.loads(body)
+        assert error["error_code"] == "error.layout_invalid"
+
+        legacy = {**template, "elements": []}
+        (server.template_store.root / f"{template['id']}.json").write_text(json.dumps(legacy), encoding="utf-8")
+        status, body, _ = _http_request(server, "GET", "/templates", headers=headers)
+        assert status == 200
+        assert json.loads(body)["templates"] == [{
+            "id": template["id"], "name": template["name"], "media_id": "40x25",
+            "updated_at": template["updated_at"], "printable": False,
+        }]
+        status, opened, _ = _http_request(server, "GET", f"/templates/{template['id']}", headers=headers)
+        assert status == 200
+        assert json.loads(opened)["elements"] == []
+
+        status, error = _prepare_label(server, headers, printer["revision"], {"template_id": template["id"]})
+        assert status == 400
+        assert error["error_code"] == "error.layout_invalid"
+
+
+def test_saved_template_preparation_checks_media_and_returns_normal_preview_job(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(_template_payload()).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        template = json.loads(body)
+        printer = _save_printer(server, headers, "Fixture", 9100, "32x25")
+
+        status, body = _prepare_label(server, headers, printer["revision"], {"template_id": template["id"]})
+        assert status == 409
+        assert body["error_code"] == "error.template_media_mismatch"
+
+        printer = _save_printer(server, headers, "Fixture", 9100, "40x25")
+        status, job = _prepare_label(server, headers, printer["revision"], {"template_id": template["id"]})
+        assert status == 201
+        assert job["type"] == "label"
+        assert job["printer"]["media_id"] == "40x25"
+        assert (job["width_dots"], job["height_dots"]) == (320, 200)
+        preview_status, preview, response_headers = _http_request(
+            server, "GET", f"/jobs/{job['id']}/preview/1", headers=headers
+        )
+        assert preview_status == 200
+        assert response_headers["Content-Type"] == "image/png"
+        assert Image.open(io.BytesIO(preview)).size == (320, 200)
+
+
+def test_saved_template_batch_transfers_generated_bytes_to_tcp_emulator(tmp_path):
+    with _running_server(tmp_path) as server, socket.socket() as receiver:
+        receiver.bind(("127.0.0.1", 0))
+        receiver.listen()
+        receiver.settimeout(3)
+        captured = bytearray()
+
+        def collect():
+            connection, _ = receiver.accept()
+            with connection:
+                while chunk := connection.recv(4096):
+                    captured.extend(chunk)
+
+        receiving = threading.Thread(target=collect)
+        receiving.start()
+        headers = _session_headers(server)
+        printer = _save_printer(server, headers, "Synthetic receiver", receiver.getsockname()[1], "40x25")
+        payload = _template_payload()
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(payload).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        template = json.loads(body)
+
+        status, job = _prepare_label(server, headers, printer["revision"], {"template_id": template["id"]})
+        assert status == 201
+        expected_image, expected_zpl = render_label(payload["elements"], server.profile_snapshot()[0])
+        assert job["type"] == "label"
+        assert job["width_dots"] == expected_image.width
+
+        status, batch = _create_batch(server, headers, [{"job_id": job["id"], "copies": 1}])
+        assert status == 201
+        assert batch["state"] == "ready"
+        assert batch["items"][0]["template_id"] == template["id"]
+        assert batch["items"][0]["printer"]["media_id"] == "40x25"
+        status, result = _batch_action(server, headers, batch["id"], "start", {"attempt": 1})
+        assert status == 200
+        assert result["state"] == "sent"
+        assert result["items"][0]["sent"] == 1
+        assert result["items"][0]["template_id"] == template["id"]
+        receiving.join(timeout=3)
+        assert not receiving.is_alive()
+        assert bytes(captured) == expected_zpl
+
+
+def test_batch_preserves_template_source_and_printer_after_profile_change(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        printer = _save_printer(server, headers, "Fixture", 9100, "40x25")
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(_template_payload()).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        template = json.loads(body)
+        status, job = _prepare_label(server, headers, printer["revision"], {"template_id": template["id"]})
+        assert status == 201
+        status, batch = _create_batch(server, headers, [{"job_id": job["id"], "copies": 2}])
+        assert status == 201
+
+        changed_printer = _save_printer(server, headers, "Changed fixture", 9100, "40x25")
+        status, _ = _batch_action(server, headers, batch["id"], "start", {"attempt": 1})
+        assert status == 409
+        status, body, _ = _http_request(server, "GET", f"/batches/{batch['id']}", headers=headers)
+        assert status == 200
+        changed = json.loads(body)
+        assert changed["state"] == "profile_changed"
+        assert changed["items"][0]["template_id"] == template["id"]
+        assert changed["items"][0]["printer"]["media_id"] == "40x25"
+
+        status, replacement_job = _prepare_label(
+            server, headers, changed_printer["revision"], {"template_id": template["id"]},
+        )
+        assert status == 201
+        status, replaced = _batch_action(server, headers, batch["id"], "replace", {
+            "items": [{"index": 0, "job_id": replacement_job["id"]}],
+        })
+        assert status == 200
+        assert replaced["items"][0]["template_id"] == template["id"]
+        assert replaced["items"][0]["printer"]["media_id"] == "40x25"
+
+
+def test_resuming_template_batch_rejects_changed_source_content(tmp_path, monkeypatch):
+    sends = 0
+
+    def send_first_copy_then_fail(_payload, _profile):
+        nonlocal sends
+        sends += 1
+        if sends == 2:
+            raise ConnectionFailed()
+
+    monkeypatch.setattr(jobs_module, "send_payload", send_first_copy_then_fail)
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        printer = _save_printer(server, headers, "Fixture", 9100, "40x25")
+        status, body, _ = _http_request(
+            server, "POST", "/templates", json.dumps(_template_payload()).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        template = json.loads(body)
+        status, job = _prepare_label(server, headers, printer["revision"], {"template_id": template["id"]})
+        assert status == 201
+        status, batch = _create_batch(server, headers, [{"job_id": job["id"], "copies": 2}])
+        assert status == 201
+        source_revision = batch["items"][0]["template_revision"]
+        assert re.fullmatch(r"[0-9a-f]{64}", source_revision)
+
+        status, partial = _batch_action(server, headers, batch["id"], "start", {"attempt": 1})
+        assert status == 503
+        assert partial["state"] == "connection_failed"
+        assert partial["batch"]["items"][0]["sent"] == 1
+
+        changed_printer = _save_printer(server, headers, "Changed fixture", 9100, "40x25")
+        status, changed = _batch_action(server, headers, batch["id"], "start", {"attempt": 2})
+        assert status == 409
+        assert changed["state"] == "profile_changed"
+
+        updated_payload = _template_payload()
+        updated_payload["elements"][0]["value"] = "EDITED-42"
+        status, _, _ = _http_request(
+            server, "PUT", f"/templates/{template['id']}", json.dumps(updated_payload).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        existing_jobs = set(server.job_store.jobs)
+        status, error = _prepare_label(server, headers, changed_printer["revision"], {
+            "template_id": template["id"], "template_revision": source_revision,
+        })
+        assert status == 409
+        assert error["error_code"] == "error.template_changed"
+        assert set(server.job_store.jobs) == existing_jobs
+
+        status, current_job = _prepare_label(server, headers, changed_printer["revision"], {
+            "template_id": template["id"],
+        })
+        assert status == 201
+        status, error = _batch_action(server, headers, batch["id"], "replace", {
+            "items": [{"index": 0, "job_id": current_job["id"]}],
+        })
+        assert status == 409
+        assert error["error_code"] == "error.template_changed"
+        assert server.job_store.batches[batch["id"]].items[0].job_id == job["id"]
+        assert current_job["id"] not in server.job_store.reserved_jobs
+
+
+def test_media_options_and_saved_profile_include_selected_geometry(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        status, page, _ = _http_request(server, "GET", "/", headers=headers)
+        assert status == 200
+        assert b'<option value="50x30" data-width-mm="50" data-height-mm="30">50 \xc3\x97 30 mm</option>' in page
+        for media in MEDIA_PROFILES:
+            option = (
+                f'<option value="{media.identifier}" data-width-mm="{media.width_mm}" '
+                f'data-height-mm="{media.height_mm}"'
+            ).encode()
+            assert option in page
+
+        printer = _save_printer(server, headers, "Fixture", 9100, "40x25", dpi=300)
+
+        assert printer["media_id"] == "40x25"
+        assert (printer["media_width_mm"], printer["media_height_mm"]) == (40, 25)
+
+
+def test_designed_label_uses_session_job_preview_and_selected_media(tmp_path):
+    elements = [
+        {"type": "text", "value": "Synthetic label", "x_mm": 4, "y_mm": 4, "width_mm": 45, "height_mm": 10},
+        {"type": "qr", "value": "demo-qr-123", "x_mm": 4, "y_mm": 20, "width_mm": 28, "height_mm": 28},
+        {"type": "code128", "value": "BOX-2048", "x_mm": 40, "y_mm": 22, "width_mm": 50, "height_mm": 16},
+    ]
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        printer = _save_printer(server, headers, "Fixture", 9100, "100x150", dpi=203)
+        status, job = _prepare_label(server, headers, printer["revision"], elements)
+
+        assert status == 201
+        assert job["type"] == "label"
+        assert job["printer"]["media_id"] == "100x150"
+        assert (job["width_dots"], job["height_dots"]) == (800, 1200)
+        preview_status, preview, response_headers = _http_request(
+            server, "GET", f"/jobs/{job['id']}/preview/1", headers=headers
+        )
+        assert preview_status == 200
+        assert response_headers["Content-Type"] == "image/png"
+        assert Image.open(io.BytesIO(preview)).size == (800, 1200)
+        zpl = (tmp_path / "jobs" / job["id"] / "print.zpl").read_bytes()
+        assert b"^PW800" in zpl and b"^LL1200" in zpl
+        assert zpl.startswith(b"^XA\n") and zpl.endswith(b"^XZ\n")
+
+
+def test_media_change_rejects_stale_designed_label_before_tcp(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        old_printer = _save_printer(server, headers, "Fixture", 9100, "100x150")
+        status, job = _prepare_label(server, headers, old_printer["revision"], [
+            {"type": "text", "value": "Synthetic", "x_mm": 2, "y_mm": 2, "width_mm": 20, "height_mm": 8},
+        ])
+        assert status == 201
+
+        current_printer = _save_printer(server, headers, "Fixture", 9100, "40x25")
+        status, rejected = _job_action(server, headers, job["id"])
+
+        assert current_printer["revision"] != old_printer["revision"]
+        assert status == 409
+        assert rejected["state"] == "profile_changed"
+        assert rejected["printer"]["media_id"] == "40x25"
+        assert not (tmp_path / "jobs" / job["id"]).exists()
+
+
+def test_designed_label_rejects_elements_outside_media(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        printer = _save_printer(server, headers, "Fixture", 9100, "32x25")
+        status, error = _prepare_label(server, headers, printer["revision"], [
+            {"type": "text", "value": "Synthetic", "x_mm": 20, "y_mm": 2, "width_mm": 13, "height_mm": 8},
+        ])
+
+        assert status == 400
+        assert error["error_code"] == "error.layout_bounds"
 
 
 def _job_action(server, headers, job_id, action="print"):

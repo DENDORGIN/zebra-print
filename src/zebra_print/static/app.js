@@ -25,6 +25,7 @@
   const queueList = document.querySelector("#queue-items");
   const queueSummary = document.querySelector("#queue-summary");
   const skipUnknownButton = document.querySelector("#skip-unknown");
+  const discardBatchButton = document.querySelector("#discard-batch");
   const status = document.querySelector("#status");
   const confirmationDialog = document.querySelector("#confirmation-dialog");
   const confirmationTitle = document.querySelector("#confirmation-title");
@@ -36,9 +37,28 @@
   const previewPages = document.querySelector("#preview-pages");
   const pageCount = document.querySelector("#page-count");
   const jobPrinter = document.querySelector("#job-printer");
+  const readyTab = document.querySelector("#ready-tab");
+  const templatesTab = document.querySelector("#templates-tab");
+  const readyPanel = document.querySelector("#ready-panel");
+  const templatesPanel = document.querySelector("#templates-panel");
+  const readyTemplateSelect = document.querySelector("#ready-template-select");
+  const readyTemplateAdd = document.querySelector("#ready-template-add");
+  const readyTemplateStatus = document.querySelector("#ready-template-status");
+  const librarySelect = document.querySelector("#library-select");
+  const templateNameInput = document.querySelector("#template-name");
+  const editorMediaSelect = document.querySelector("#editor-media");
+  const editorCenterButton = document.querySelector("#editor-center");
+  const templateStatus = document.querySelector("#template-status");
+  const templateNewButton = document.querySelector("#template-new");
+  const templateOpenButton = document.querySelector("#template-open");
+  const templateSaveButton = document.querySelector("#template-save");
+  const templateSaveAsButton = document.querySelector("#template-save-as");
+  const templateDeleteButton = document.querySelector("#template-delete");
   const settings = document.querySelector("#printer-settings");
   const settingsToggle = document.querySelector("#settings-toggle");
   const saveButton = settings.querySelector('button[type="submit"]');
+  const editorElementsNode = document.querySelector("#editor-elements");
+  const editorEmpty = document.querySelector("#editor-empty");
   const languageSelect = document.querySelector("#language-select");
   let selectedFile = null;
   let activeJob = null;
@@ -56,6 +76,15 @@
   let batchPollTimer = null;
   let confirmationResolve = null;
   let confirmationState = null;
+  let confirmationOpener = null;
+  let confirmationOpenerPanel = null;
+  let editorElements = [];
+  let nextEditorElementId = 1;
+  let editorRevision = 0;
+  let editorDirty = false;
+  let openTemplateId = null;
+  let libraryTemplates = [];
+  const templateStatusStates = new Map();
   let statusState = {key: "", kind: "", params: {}};
   let buttonState = {key: "file.prepare", params: {}};
 
@@ -71,15 +100,17 @@
   const renderConfirmation = () => {
     if (!confirmationState) return;
     confirmationTitle.textContent = t(confirmationState.titleKey);
-    confirmationDescription.textContent = t(confirmationState.descriptionKey);
+    confirmationDescription.textContent = t(confirmationState.descriptionKey, confirmationState.descriptionParams);
     confirmationFile.textContent = confirmationState.fileName || "";
     confirmationFile.hidden = !confirmationState.fileName;
     confirmationCancel.textContent = t(confirmationState.cancelKey);
     confirmationAccept.textContent = t(confirmationState.acceptKey);
   };
-  const confirmAction = ({titleKey, descriptionKey, fileName, cancelKey, acceptKey}) => {
+  const confirmAction = ({titleKey, descriptionKey, descriptionParams = {}, fileName, cancelKey, acceptKey}) => {
     if (confirmationResolve) return Promise.resolve(false);
-    confirmationState = {titleKey, descriptionKey, fileName, cancelKey, acceptKey};
+    confirmationOpener = document.activeElement === document.body ? null : document.activeElement;
+    confirmationOpenerPanel = readyPanel.hidden ? templatesPanel : readyPanel;
+    confirmationState = {titleKey, descriptionKey, descriptionParams, fileName, cancelKey, acceptKey};
     renderConfirmation();
     confirmationDialog.returnValue = "";
     const result = new Promise((resolve) => {
@@ -94,7 +125,8 @@
     printButton.firstElementChild.textContent = t(key, params);
   };
   const validCopies = (copies) => Number.isInteger(Number(copies)) && Number(copies) >= 1 && Number(copies) <= 10;
-  const isBatchQueue = () => Boolean(batchId) || queueItems.length > 1 || queueItems.some((item) => Number(item.copies) !== 1);
+  const isBatchQueue = () => Boolean(batchId) || queueItems.length > 1
+    || queueItems.some((item) => Number(item.copies) !== 1 || Boolean(item.templateId));
   const isPausedBatch = () => batchId && ["expired", "preparation_failed", "profile_changed"].includes(batchState?.state);
   const validQueue = () => queueItems.length > 0 && queueItems.length <= 10 && queueItems.every((item) => validCopies(item.copies));
   const queueCounts = () => {
@@ -110,7 +142,7 @@
     const zplFiles = queueItems.filter((item) => item.type === "zpl"
       || item.file?.name.toLowerCase().endsWith(".zpl")).length;
     return {
-      files: formatNumber(queueItems.length),
+      items: formatNumber(queueItems.length),
       copies: typeof copies === "number" ? formatNumber(copies) : copies,
       pdfLabels: typeof pdfLabels === "number" ? formatNumber(pdfLabels) : pdfLabels,
       zplFiles: formatNumber(zplFiles),
@@ -129,12 +161,15 @@
     fileCard.hidden = !item;
     if (!item) return;
     const file = item.file;
-    document.querySelector("#file-name").textContent = file?.name || t("queue.item_after_reload", {number: 1});
+    document.querySelector("#file-name").textContent = item.template?.name
+      || file?.name || t("queue.item_after_reload", {number: 1});
     document.querySelector("#file-size").textContent = file ? sizeText(file.size) : "";
-    document.querySelector("#file-type").textContent = (item.type || file?.name.split(".").pop() || "").toUpperCase();
+    document.querySelector("#file-type").textContent = item.templateId
+      ? t("templates.label") : (item.type || file?.name.split(".").pop() || "").toUpperCase();
     copyCountInput.value = String(item.copies);
     copyCountInput.disabled = Boolean(batchId) || sending || preparing;
     removeButton.disabled = sending || Boolean(batchId);
+    removeButton.setAttribute("aria-label", item.templateId ? t("queue.remove", {number: 1}) : t("file.remove"));
   };
   const renderQueue = () => {
     updateSingleCard();
@@ -147,21 +182,22 @@
         const details = document.createElement("div");
         details.className = "queue-item-details";
         const title = document.createElement("strong");
-        title.textContent = item.file?.name || t("queue.item_after_reload", {number: index + 1});
+        title.textContent = item.template?.name || item.file?.name || t("queue.item_after_reload", {number: index + 1});
         const meta = document.createElement("span");
-        const type = (item.type || item.file?.name.split(".").pop() || "").toUpperCase();
+        const type = item.templateId ? t("templates.label") : (item.type || item.file?.name.split(".").pop() || "").toUpperCase();
         const pages = item.pages ? t("queue.pages", {pages: formatNumber(item.pages)}) : "";
-        meta.textContent = [type, item.file ? sizeText(item.file.size) : "", pages].filter(Boolean).join(" · ");
+        const media = item.template?.media_id || "";
+        meta.textContent = [type, media, item.file ? sizeText(item.file.size) : "", pages].filter(Boolean).join(" · ");
         const state = document.createElement("span");
         state.className = "queue-state";
         state.textContent = t(queueStateKey(item));
         details.appendChild(title);
         details.appendChild(meta);
-        if (item.job?.printer && item.type === "pdf" && batchState?.state !== "sent") {
+        if (item.job?.printer && ["pdf", "label"].includes(item.type) && batchState?.state !== "sent") {
           const previewButton = document.createElement("button");
           previewButton.type = "button";
           previewButton.className = "queue-preview-button secondary-button";
-          previewButton.textContent = t("queue.preview", {number: index + 1});
+          previewButton.textContent = t(item.type === "label" ? "queue.preview_label" : "queue.preview", {number: index + 1});
           previewButton.addEventListener("click", () => {
             renderPreview(item.job);
             previewSection.scrollIntoView?.({block: "start"});
@@ -218,9 +254,13 @@
       queueItems = payload.items.map((item, index) => ({
         id: queueItems[index]?.id || nextQueueItemId++,
         file: queueItems[index]?.file || null,
+        templateId: item.template_id === undefined ? queueItems[index]?.templateId || null : item.template_id,
+        templateRevision: item.template_revision === undefined
+          ? queueItems[index]?.templateRevision || null : item.template_revision,
+        template: queueItems[index]?.template || libraryTemplates.find((template) => template.id === item.template_id) || null,
         job: queueItems[index]?.job?.id === item.job_id
           ? queueItems[index].job
-          : {id: item.job_id, type: item.type, pages: item.pages},
+          : {id: item.job_id, type: item.type, pages: item.pages, printer: item.printer || null},
         replacementOldJob: queueItems[index]?.replacementOldJob || null,
         type: item.type, pages: item.pages, copies: item.copies, serverState: item.state,
       }));
@@ -257,7 +297,8 @@
     const pending = batchState?.items?.some((item) => item.sent + item.skipped < item.copies && !item.unknown) || false;
     const canReplace = !isPausedBatch() || queueItems.every((item, index) => {
       const progress = batchState?.items?.[index];
-      return !progress || progress.sent + progress.skipped >= progress.copies || progress.unknown || Boolean(item.file);
+      return !progress || progress.sent + progress.skipped >= progress.copies || progress.unknown
+        || Boolean(item.file || item.templateId);
     });
     if (batchId && batchState?.state === "recovering") {
       buttonText("button.check_queue");
@@ -277,19 +318,39 @@
       printButton.disabled = !validQueue() || confirming || preparing || sending || saving || uncertain;
     } else {
       buttonText(activeJob ? "button.print" : "file.prepare");
-      printButton.disabled = !selectedFile || confirming || preparing || sending || saving || uncertain || !validQueue();
+      const standaloneLabelReady = activeJob?.type === "label" && queueItems.length === 0;
+      const fileQueueReady = Boolean(selectedFile) && validQueue();
+      printButton.disabled = (!standaloneLabelReady && !fileQueueReady)
+        || confirming || preparing || sending || saving || uncertain;
     }
     fileInput.disabled = sending || preparing || confirming || saving || batchSending || batchState?.state === "recovering";
     removeButton.disabled = sending || Boolean(batchId);
     skipUnknownButton.hidden = !(batchId && batchState?.state === "unknown");
     skipUnknownButton.disabled = sending || confirming || saving;
+    discardBatchButton.hidden = !batchId || !batchState || sending || batchSending
+      || ["unknown", "recovering", "sent"].includes(batchState.state);
+    discardBatchButton.disabled = confirming || preparing || sending || saving;
     saveButton.disabled = saving || sending || preparing;
+    const completedBatch = batchId && batchState?.state === "sent";
+    readyTemplateAdd.disabled = saving || preparing || sending || confirming
+      || Boolean(batchId && !completedBatch) || !readyTemplateSelect.value || (!completedBatch && queueItems.length >= 10);
+    templateNewButton.disabled = saving || preparing || sending || confirming;
+    templateOpenButton.disabled = saving || preparing || sending || confirming || !librarySelect.value;
+    templateSaveButton.disabled = saving || preparing || sending || confirming || !templateNameInput.value.trim();
+    templateSaveAsButton.disabled = saving || preparing || sending || confirming || !templateNameInput.value.trim();
+    templateDeleteButton.disabled = saving || preparing || sending || confirming || !librarySelect.value;
+    templateNameInput.disabled = saving || preparing || sending || confirming;
+    editorMediaSelect.disabled = saving || preparing || sending || confirming;
+    for (const item of editorElements) item.node.disabled = saving || preparing || sending || confirming;
+    for (const id of ["#editor-add-text", "#editor-add-qr", "#editor-add-code128", "#editor-center"]) {
+      document.querySelector(id).disabled = saving || preparing || sending || confirming;
+    }
   };
   const jobPath = (job) => "/jobs/" + encodeURIComponent(job.id);
-  const postJson = async (path, body) => {
+  const postJson = async (path, body, extraHeaders = {}) => {
     const response = await fetch(path, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, ...extraHeaders },
       body: JSON.stringify(body),
       cache: "no-store",
     });
@@ -317,6 +378,66 @@
     }
     return payload;
   };
+  const setTemplateStatus = (element, key, kind = "", params = {}) => {
+    templateStatusStates.set(element, {key, kind, params});
+    element.textContent = key ? t(key, params) : "";
+    element.className = "status " + kind;
+  };
+  const rerenderTemplateStatuses = () => {
+    for (const [element, state] of templateStatusStates) {
+      element.textContent = state.key ? t(state.key, state.params) : "";
+      element.className = "status " + state.kind;
+    }
+  };
+  const updateTemplateSelects = () => {
+    const fill = (select, placeholderKey, availableTemplates = libraryTemplates) => {
+      const selected = select.value;
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = t(placeholderKey);
+      select.replaceChildren(placeholder, ...availableTemplates.map((template) => {
+        const option = document.createElement("option");
+        option.value = template.id;
+        option.textContent = `${template.name} · ${template.media_id}`;
+        return option;
+      }));
+      select.value = availableTemplates.some((template) => template.id === selected) ? selected : "";
+    };
+    fill(readyTemplateSelect, "templates.choose_to_print", libraryTemplates.filter((template) => template.printable !== false));
+    fill(librarySelect, "templates.choose_to_open");
+    refreshControls();
+  };
+  const loadTemplateLibrary = async () => {
+    try {
+      const response = await fetch("/templates", {cache: "no-store"});
+      const result = await readResponse(response);
+      libraryTemplates = Array.isArray(result.templates) ? result.templates : [];
+      updateTemplateSelects();
+      const errors = Array.isArray(result.errors) ? result.errors : [];
+      if (errors.length) {
+        setTemplateStatus(templateStatus, "templates.corrupt_count", "error", {count: formatNumber(errors.length)});
+        setTemplateStatus(readyTemplateStatus, "templates.corrupt_count", "error", {count: formatNumber(errors.length)});
+      } else if (!libraryTemplates.length) {
+        setTemplateStatus(templateStatus, "templates.empty");
+        setTemplateStatus(readyTemplateStatus, "");
+      } else {
+        setTemplateStatus(templateStatus, "");
+        setTemplateStatus(readyTemplateStatus, "");
+      }
+    } catch (error) {
+      setTemplateStatus(templateStatus, error.errorCode || "error.request_not_completed", "error", error.errorParams || {});
+      setTemplateStatus(readyTemplateStatus, error.errorCode || "error.request_not_completed", "error", error.errorParams || {});
+    }
+  };
+  const templateRequest = async (method, path, body) => {
+    const response = await fetch(path, {
+      method,
+      headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+      ...(body === undefined ? {} : {body: JSON.stringify(body)}),
+      cache: "no-store",
+    });
+    return readResponse(response);
+  };
   const discard = (job) => {
     if (job) postJson(jobPath(job) + "/discard", {}).catch(() => {
       // The server also removes abandoned jobs when their lifetime expires.
@@ -336,11 +457,314 @@
     previewSection.hidden = true;
     buttonText("file.prepare");
   };
-  const clearQueue = () => {
+  const editorTypeKey = (type) => ({
+    text: "editor.type_text", qr: "editor.type_qr", code128: "editor.type_code128",
+  }[type]);
+  const updateEditorLabels = () => {
+    editorElements.forEach((item, index) => {
+      item.legend.textContent = t("editor.element", {
+        number: formatNumber(index + 1),
+        type: t(editorTypeKey(item.type)),
+      });
+      item.removeButton.setAttribute("aria-label", t("editor.remove", {number: formatNumber(index + 1)}));
+    });
+    editorEmpty.hidden = editorElements.length > 0;
+  };
+  const invalidateDesignedJob = () => {
+    editorRevision += 1;
+    if (activeJob?.type === "label") clearJob();
+    refreshControls();
+  };
+  const markEditorChanged = () => {
+    editorDirty = true;
+    invalidateDesignedJob();
+  };
+  const centerEditorElements = () => {
+    if (!editorElements.length) {
+      setTemplateStatus(templateStatus, "editor.center_empty", "error");
+      return;
+    }
+    const media = editorMediaSelect.selectedOptions?.[0];
+    const mediaWidth = Number(media?.dataset?.widthMm);
+    const mediaHeight = Number(media?.dataset?.heightMm);
+    if (!Number.isFinite(mediaWidth) || !Number.isFinite(mediaHeight) || mediaWidth <= 0 || mediaHeight <= 0) {
+      setTemplateStatus(templateStatus, "editor.center_invalid", "error");
+      return;
+    }
+    const centered = editorElements.map((item) => {
+      const rawGeometry = [item.x.value, item.y.value, item.width.value, item.height.value];
+      if (rawGeometry.some((value) => String(value).trim() === "")) return null;
+      const [x, y, width, height] = rawGeometry.map(Number);
+      if (!rawGeometry.every((value) => Number.isFinite(Number(value)))
+        || width <= 0 || height <= 0 || width > mediaWidth || height > mediaHeight) return null;
+      return {item, x: (mediaWidth - width) / 2, y: (mediaHeight - height) / 2};
+    });
+    if (centered.some((position) => position === null)) {
+      setTemplateStatus(templateStatus, "editor.center_invalid", "error");
+      return;
+    }
+    let changed = false;
+    for (const {item, x, y} of centered) {
+      if (Number(item.x.value) !== x) {
+        item.x.value = String(x);
+        changed = true;
+      }
+      if (Number(item.y.value) !== y) {
+        item.y.value = String(y);
+        changed = true;
+      }
+    }
+    if (changed) markEditorChanged();
+    setTemplateStatus(templateStatus, "editor.centered", "success");
+  };
+  const addEditorElement = (type, {markDirty = true, focus = true} = {}) => {
+    if (editorElements.length >= 20) {
+      showStatus("error.layout_invalid", "error", {max: 20});
+      return;
+    }
+    const item = {
+      type,
+      node: document.createElement("fieldset"),
+      legend: document.createElement("legend"),
+      removeButton: document.createElement("button"),
+    };
+    item.node.className = "editor-element";
+    item.node.appendChild(item.legend);
+    const valueLabel = document.createElement("label");
+    valueLabel.className = "editor-value";
+    const valueTitle = document.createElement("span");
+    valueTitle.setAttribute("data-i18n", "editor.value");
+    valueTitle.textContent = t("editor.value");
+    item.value = document.createElement("input");
+    item.value.type = "text";
+    item.value.maxLength = type === "code128" ? 80 : 512;
+    item.value.autocomplete = "off";
+    item.value.addEventListener("input", markEditorChanged);
+    valueLabel.appendChild(valueTitle);
+    valueLabel.appendChild(item.value);
+    item.node.appendChild(valueLabel);
+    const geometry = document.createElement("div");
+    geometry.className = "editor-geometry";
+    const fields = [
+      ["x", "editor.x", "2"],
+      ["y", "editor.y", "2"],
+      ["width", "editor.width", "20"],
+      ["height", "editor.height", type === "qr" ? "20" : type === "code128" ? "10" : "8"],
+    ];
+    for (const [field, key, initial] of fields) {
+      const label = document.createElement("label");
+      const title = document.createElement("span");
+      title.setAttribute("data-i18n", key);
+      title.textContent = t(key);
+      const input = document.createElement("input");
+      input.type = "number";
+      input.min = field === "width" || field === "height" ? "0.1" : "0";
+      input.max = "150";
+      input.step = "0.1";
+      input.value = initial;
+      input.addEventListener("input", markEditorChanged);
+      label.appendChild(title);
+      label.appendChild(input);
+      geometry.appendChild(label);
+      item[field] = input;
+    }
+    item.node.appendChild(geometry);
+    item.removeButton.type = "button";
+    item.removeButton.className = "secondary-button editor-remove";
+    item.removeButton.textContent = "×";
+    item.removeButton.addEventListener("click", () => {
+      editorElements = editorElements.filter((candidate) => candidate !== item);
+      editorElementsNode.replaceChildren(...editorElements.map((candidate) => candidate.node));
+      updateEditorLabels();
+      markEditorChanged();
+    });
+    item.node.appendChild(item.removeButton);
+    editorElements.push(item);
+    editorElementsNode.appendChild(item.node);
+    updateEditorLabels();
+    if (markDirty) markEditorChanged();
+    else refreshControls();
+    if (focus) item.value.focus();
+    return item;
+  };
+  const editorModel = () => ({
+    name: templateNameInput.value.trim(),
+    media_id: editorMediaSelect.value,
+    elements: editorElements.map((item) => ({
+      type: item.type,
+      value: item.value.value,
+      x_mm: Number(item.x.value),
+      y_mm: Number(item.y.value),
+      width_mm: Number(item.width.value),
+      height_mm: Number(item.height.value),
+    })),
+  });
+  const applyEditorModel = (template) => {
+    editorElements = [];
+    editorElementsNode.replaceChildren();
+    for (const element of template.elements) {
+      const item = addEditorElement(element.type, {markDirty: false, focus: false});
+      if (!item) continue;
+      item.value.value = element.value;
+      item.x.value = String(element.x_mm);
+      item.y.value = String(element.y_mm);
+      item.width.value = String(element.width_mm);
+      item.height.value = String(element.height_mm);
+    }
+    templateNameInput.value = template.name;
+    editorMediaSelect.value = template.media_id;
+    openTemplateId = template.id;
+    editorDirty = false;
+    invalidateDesignedJob();
+  };
+  const confirmDiscardEditor = async () => {
+    if (!editorDirty) return true;
+    confirming = true;
+    refreshControls();
+    try {
+      return await confirmAction({
+        titleKey: "templates.discard_title",
+        descriptionKey: "templates.discard_description",
+        fileName: templateNameInput.value.trim() || t("templates.untitled"),
+        cancelKey: "modal.cancel",
+        acceptKey: "templates.discard",
+      });
+    } finally {
+      confirming = false;
+      refreshControls();
+    }
+  };
+  const loadSelectedTemplate = async () => {
+    const identifier = librarySelect.value;
+    if (!identifier || !(await confirmDiscardEditor())) return;
+    saving = true;
+    refreshControls();
+    try {
+      const template = await templateRequest("GET", "/templates/" + encodeURIComponent(identifier));
+      applyEditorModel(template);
+      setTemplateStatus(templateStatus, "templates.loaded", "success", {name: template.name});
+    } catch (error) {
+      setTemplateStatus(templateStatus, error.errorCode || "error.request_not_completed", "error", error.errorParams || {});
+    } finally {
+      saving = false;
+      refreshControls();
+    }
+  };
+  const startNewTemplate = async () => {
+    if (!(await confirmDiscardEditor())) return;
+    editorElements = [];
+    editorElementsNode.replaceChildren();
+    updateEditorLabels();
+    templateNameInput.value = "";
+    editorMediaSelect.value = settings.elements.namedItem("media_id").value;
+    openTemplateId = null;
+    editorDirty = false;
+    invalidateDesignedJob();
+    setTemplateStatus(templateStatus, "templates.new_started");
+    templateNameInput.focus();
+  };
+  const saveTemplate = async (asCopy = false) => {
+    const model = editorModel();
+    if (!model.name) {
+      setTemplateStatus(templateStatus, "templates.name_required", "error");
+      templateNameInput.focus();
+      return;
+    }
+    if (!model.elements.length) {
+      setTemplateStatus(templateStatus, "error.layout_invalid", "error", {max: 20});
+      return;
+    }
+    saving = true;
+    refreshControls();
+    try {
+      const create = asCopy || !openTemplateId;
+      const saved = await templateRequest(
+        create ? "POST" : "PUT",
+        create ? "/templates" : "/templates/" + encodeURIComponent(openTemplateId),
+        model,
+      );
+      openTemplateId = saved.id;
+      templateNameInput.value = saved.name;
+      editorDirty = false;
+      await loadTemplateLibrary();
+      librarySelect.value = saved.id;
+      setTemplateStatus(templateStatus, create ? "templates.saved" : "templates.updated", "success", {name: saved.name});
+    } catch (error) {
+      setTemplateStatus(templateStatus, error.errorCode || "error.request_not_completed", "error", error.errorParams || {});
+    } finally {
+      saving = false;
+      refreshControls();
+    }
+  };
+  const deleteSelectedTemplate = async () => {
+    const identifier = librarySelect.value;
+    const selected = libraryTemplates.find((template) => template.id === identifier);
+    if (!selected) return;
+    confirming = true;
+    refreshControls();
+    let accepted = false;
+    try {
+      accepted = await confirmAction({
+        titleKey: "templates.delete_title",
+        descriptionKey: "templates.delete_description",
+        fileName: selected.name,
+        cancelKey: "modal.cancel",
+        acceptKey: "templates.delete",
+      });
+    } finally {
+      confirming = false;
+      refreshControls();
+    }
+    if (!accepted) return;
+    saving = true;
+    refreshControls();
+    try {
+      await templateRequest("DELETE", "/templates/" + encodeURIComponent(identifier));
+      if (openTemplateId === identifier) {
+        openTemplateId = null;
+        editorDirty = true;
+      }
+      await loadTemplateLibrary();
+      librarySelect.value = "";
+      setTemplateStatus(templateStatus, "templates.deleted", "success", {name: selected.name});
+    } catch (error) {
+      setTemplateStatus(templateStatus, error.errorCode || "error.request_not_completed", "error", error.errorParams || {});
+    } finally {
+      saving = false;
+      refreshControls();
+    }
+  };
+  const addSelectedTemplateToQueue = () => {
+    const template = libraryTemplates.find((item) => item.id === readyTemplateSelect.value);
+    const completedBatch = batchId && batchState?.state === "sent";
+    if (
+      !template || template.printable === false || (!completedBatch && queueItems.length >= 10)
+      || saving || preparing || sending || confirming
+    ) return;
+    if (batchId) {
+      if (!completedBatch) return;
+      clearQueue();
+    }
+    queueItems.push({
+      id: nextQueueItemId++,
+      templateId: template.id,
+      template,
+      copies: 1,
+      job: null,
+      type: "label",
+      state: "selected",
+    });
+    selectedFile = queueItems.length === 1 ? null : queueItems[0]?.file || null;
+    setTemplateStatus(readyTemplateStatus, "templates.added_to_queue", "success", {name: template.name});
+    renderQueue();
+    refreshControls();
+  };
+  const clearQueue = (discardServerBatch = true) => {
     if (confirming && confirmationResolve) confirmationDialog.close("cancel");
     selectionVersion += 1;
-    if (batchId) discardBatch();
-    else queueItems.forEach((item) => discard(item.job));
+    if (batchId) {
+      if (discardServerBatch) discardBatch();
+    } else queueItems.forEach((item) => discard(item.job));
     queueItems = [];
     selectedFile = null;
     activeJob = null;
@@ -352,6 +776,33 @@
     previewSection.hidden = true;
     renderQueue();
   };
+  const cancelBatch = async () => {
+    const identifier = batchId;
+    if (
+      !identifier || !batchState || ["sending", "unknown", "recovering", "sent"].includes(batchState.state)
+      || confirming || preparing || sending || saving
+    ) return;
+    confirming = true;
+    refreshControls();
+    try {
+      const accepted = await confirmAction({
+        titleKey: "queue.cancel_title",
+        descriptionKey: "queue.cancel_description",
+        cancelKey: "modal.cancel",
+        acceptKey: "queue.cancel",
+      });
+      if (!accepted || identifier !== batchId) return;
+      await postJson("/batches/" + encodeURIComponent(identifier) + "/discard", {});
+      if (identifier !== batchId) return;
+      clearQueue(false);
+      showStatus("queue.canceled", "success");
+    } catch (error) {
+      showError(error);
+    } finally {
+      confirming = false;
+      refreshControls();
+    }
+  };
   const setFile = (file) => {
     clearQueue();
     uncertain = false;
@@ -359,6 +810,8 @@
     else showStatus("");
   };
   const appendFiles = (files) => {
+    editorRevision += 1;
+    if (activeJob?.type === "label") clearJob();
     if (batchState?.state === "sent") clearQueue();
     if (batchId && !isPausedBatch()) {
       showStatus("queue.unavailable", "error");
@@ -369,7 +822,7 @@
     const pendingReplacement = isPausedBatch()
       ? queueItems.map((item, index) => ({item, index, progress: batchState.items[index]}))
         .filter(({item, progress}) => progress && progress.sent + progress.skipped < progress.copies
-          && !progress.unknown && !item.file)
+          && !progress.unknown && !item.file && !item.templateId)
       : [];
     for (const file of files) {
       const extension = file.name.split(".").pop().toLowerCase();
@@ -438,7 +891,7 @@
     connectionDot.classList.remove("offline");
     connectionDot.setAttribute("data-configured", "true");
     connectionDot.setAttribute("aria-label", t("printer.configured"));
-    for (const field of ["name", "host", "port", "dpi"]) {
+    for (const field of ["name", "host", "port", "dpi", "media_id"]) {
       settings.elements.namedItem(field).value = String(printer[field]);
     }
   };
@@ -458,6 +911,33 @@
     showError(error);
   };
 
+  const workflowTabs = [readyTab, templatesTab];
+  const activateWorkflowTab = (selectedTab, focus = false) => {
+    for (const tab of workflowTabs) {
+      const active = tab === selectedTab;
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+    }
+    readyPanel.hidden = selectedTab !== readyTab;
+    templatesPanel.hidden = selectedTab !== templatesTab;
+    if (focus) selectedTab.focus();
+  };
+  for (const tab of workflowTabs) {
+    tab.addEventListener("click", () => activateWorkflowTab(tab));
+    tab.addEventListener("keydown", (event) => {
+      const currentIndex = workflowTabs.indexOf(tab);
+      let nextIndex = currentIndex;
+      if (event.key === "ArrowRight") nextIndex = (currentIndex + 1) % workflowTabs.length;
+      else if (event.key === "ArrowLeft") nextIndex = (currentIndex + workflowTabs.length - 1) % workflowTabs.length;
+      else if (event.key === "Home") nextIndex = 0;
+      else if (event.key === "End") nextIndex = workflowTabs.length - 1;
+      else return;
+      event.preventDefault();
+      activateWorkflowTab(workflowTabs[nextIndex], true);
+    });
+  }
+  activateWorkflowTab(readyTab);
+
   confirmationCancel.addEventListener("click", () => confirmationDialog.close("cancel"));
   confirmationAccept.addEventListener("click", () => confirmationDialog.close("accept"));
   confirmationDialog.addEventListener("keydown", (event) => {
@@ -476,7 +956,17 @@
       confirmationResolve = null;
       resolve(confirmationDialog.returnValue === "accept");
     }
-    queueMicrotask(() => (printButton.disabled ? fileInput : printButton).focus());
+    const opener = confirmationOpener;
+    const openerPanel = confirmationOpenerPanel;
+    confirmationOpener = null;
+    confirmationOpenerPanel = null;
+    queueMicrotask(() => {
+      const activePanel = readyPanel.hidden ? templatesPanel : readyPanel;
+      const canRestoreOpener = opener && opener.isConnected !== false && !opener.disabled && !opener.hidden
+        && activePanel === openerPanel;
+      const fallback = activePanel === readyPanel && opener === printButton ? fileInput : activePanel;
+      (canRestoreOpener ? opener : fallback).focus();
+    });
   });
 
   fileInput.addEventListener("change", () => {
@@ -533,6 +1023,21 @@
     settingsToggle.setAttribute("aria-expanded", String(!expanded));
     settings.hidden = expanded;
   });
+  document.querySelector("#editor-add-text").addEventListener("click", () => addEditorElement("text"));
+  document.querySelector("#editor-add-qr").addEventListener("click", () => addEditorElement("qr"));
+  document.querySelector("#editor-add-code128").addEventListener("click", () => addEditorElement("code128"));
+  editorCenterButton.addEventListener("click", centerEditorElements);
+  readyTemplateSelect.addEventListener("change", refreshControls);
+  librarySelect.addEventListener("change", refreshControls);
+  readyTemplateAdd.addEventListener("click", addSelectedTemplateToQueue);
+  discardBatchButton.addEventListener("click", cancelBatch);
+  templateNewButton.addEventListener("click", startNewTemplate);
+  templateOpenButton.addEventListener("click", loadSelectedTemplate);
+  templateSaveButton.addEventListener("click", () => saveTemplate(false));
+  templateSaveAsButton.addEventListener("click", () => saveTemplate(true));
+  templateDeleteButton.addEventListener("click", deleteSelectedTemplate);
+  templateNameInput.addEventListener("input", markEditorChanged);
+  editorMediaSelect.addEventListener("change", markEditorChanged);
   settings.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (saving || sending) return;
@@ -545,6 +1050,7 @@
         host: values.get("host"),
         port: Number(values.get("port")),
         dpi: Number(values.get("dpi")),
+        media_id: values.get("media_id"),
       });
       const changed = saved.printer.revision !== profileRevision;
       if (changed && !batchId) {
@@ -563,7 +1069,11 @@
       applyPrinter(saved.printer);
       showStatus(changed && selectedFile
         ? "status.profile_saved_prepare"
-        : "status.profile_saved", "success", {dpi: formatNumber(saved.printer.dpi)});
+        : "status.profile_saved", "success", {
+        dpi: formatNumber(saved.printer.dpi),
+        media: formatNumber(saved.printer.media_width_mm) + " × "
+          + formatNumber(saved.printer.media_height_mm) + " mm",
+      });
     } catch (error) {
       showError(error);
     } finally {
@@ -578,7 +1088,7 @@
     jobPrinter.textContent = t("preview.printer", {
       name: printer.name, host: printer.host, port: printer.port,
     });
-    if (job.type === "pdf") {
+    if (job.type === "pdf" || job.type === "label") {
       previewPages.replaceChildren(...Array.from({ length: job.pages }, (_, index) => {
         const image = document.createElement("img");
         image.src = jobPath(job) + "/preview/" + (index + 1);
@@ -673,7 +1183,7 @@
       ? queueItems.map((item, index) => ({item, index, progress: batchState.items[index]}))
         .filter(({progress}) => progress && progress.sent + progress.skipped < progress.copies && !progress.unknown)
       : queueItems.map((item, index) => ({item, index})).filter(({item}) => !item.job?.id);
-    if (!targets.length || targets.some(({item}) => !item.file)) {
+    if (!targets.length || targets.some(({item}) => !item.file && !item.templateId)) {
       showStatus("queue.unavailable", "error");
       return;
     }
@@ -694,7 +1204,7 @@
           replacements.push({index, job_id: item.job.id});
           continue;
         }
-        if (item.file.name.toLowerCase().endsWith(".zpl")) {
+        if (item.file?.name.toLowerCase().endsWith(".zpl")) {
           confirming = true;
           refreshControls();
           let accepted;
@@ -713,18 +1223,25 @@
         if (isPausedBatch() && item.replacementOldJob && item.job?.id !== item.replacementOldJob.id) {
           discard(item.job);
         }
-        const response = await fetch("/jobs", {
-          method: "POST",
-          headers: {
-            "X-CSRF-Token": csrf,
-            "X-Filename": encodeURIComponent(item.file.name),
-            "X-Printer-Revision": revision,
-            "Content-Type": "application/octet-stream",
-          },
-          body: item.file,
-          cache: "no-store",
-        });
-        const job = await readResponse(response);
+        let job;
+        if (item.templateId) {
+          const labelRequest = {template_id: item.templateId};
+          if (isPausedBatch() && item.templateRevision) labelRequest.template_revision = item.templateRevision;
+          job = await postJson("/labels", labelRequest, {"X-Printer-Revision": revision});
+        } else {
+          const response = await fetch("/jobs", {
+            method: "POST",
+            headers: {
+              "X-CSRF-Token": csrf,
+              "X-Filename": encodeURIComponent(item.file.name),
+              "X-Printer-Revision": revision,
+              "Content-Type": "application/octet-stream",
+            },
+            body: item.file,
+            cache: "no-store",
+          });
+          job = await readResponse(response);
+        }
         if (version !== selectionVersion) {
           discard(job);
           return;
@@ -743,7 +1260,7 @@
         item.state = "prepared";
         item.serverState = "prepared";
         if (isPausedBatch()) replacements.push({index, job_id: job.id});
-        if (queueItems.length === 1 && job.type === "pdf") renderPreview(job);
+        if (queueItems.length === 1 && ["pdf", "label"].includes(job.type)) renderPreview(job);
         renderQueue();
       }
       if (isPausedBatch()) {
@@ -907,12 +1424,18 @@
       return;
     }
     const hasZpl = queueItems.some((item) => item.type === "zpl");
-    const preparedPrinter = queueItems.find((item) => item.job?.printer)?.job.printer;
+    const preparedPrinter = queueItems.find((item, index) => {
+      const progress = batchState?.items?.[index];
+      return item.job?.printer && (!batchId || !progress
+        || (!progress.unknown && progress.sent + progress.skipped < progress.copies));
+    })?.job.printer;
     const profileDetails = t("queue.confirm_profile", {
       name: preparedPrinter?.name || document.querySelector("#printer-label").textContent,
       host: preparedPrinter?.host || document.querySelector("#printer-address").textContent,
       port: preparedPrinter?.port || settings.elements.namedItem("port").value,
       dpi: preparedPrinter?.dpi || settings.elements.namedItem("dpi").value,
+      width: formatNumber(preparedPrinter?.media_width_mm || 100),
+      height: formatNumber(preparedPrinter?.media_height_mm || 150),
     });
     confirming = true;
     refreshControls();
@@ -921,6 +1444,10 @@
       accepted = await confirmAction({
         titleKey: "queue.confirm_title",
         descriptionKey: hasZpl ? "queue.confirm_zpl" : "queue.confirm_description",
+        descriptionParams: {
+          width: formatNumber(preparedPrinter?.media_width_mm || 100),
+          height: formatNumber(preparedPrinter?.media_height_mm || 150),
+        },
         fileName: t("queue.summary", queueCounts()) + " · " + profileDetails,
         cancelKey: "modal.cancel",
         acceptKey: "modal.print",
@@ -1069,7 +1596,7 @@
       await handleQueueAction();
       return;
     }
-    if (!selectedFile || confirming || preparing || sending || saving || uncertain) return;
+    if ((!selectedFile && !activeJob) || confirming || preparing || sending || saving || uncertain) return;
     if (activeJob) await print();
     else await prepare();
   });
@@ -1085,6 +1612,9 @@
       document.documentElement.lang = preference.language;
       languageSelect.value = preference.manual ? preference.language : "browser";
       applyTranslations();
+      updateTemplateSelects();
+      rerenderTemplateStatuses();
+      updateEditorLabels();
       if (selectedFile) document.querySelector("#file-size").textContent = sizeText(selectedFile.size);
       if (previewJob) renderPreview(previewJob);
       renderQueue();
@@ -1103,5 +1633,6 @@
   buttonText(buttonState.key, buttonState.params);
   renderQueue();
   refreshControls();
+  loadTemplateLibrary();
   restoreBatch();
 })();

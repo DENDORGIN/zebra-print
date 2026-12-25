@@ -83,7 +83,9 @@ def fit_page(source: Path, profile: PrinterProfile) -> Image.Image:
         if opened.width * opened.height > MAX_RENDER_PIXELS:
             raise LocalizedValueError("error.raster_too_large")
         page = ImageOps.exif_transpose(opened).convert("L")
-    if page.width > page.height:
+    page_is_landscape = page.width > page.height
+    label_is_landscape = profile.width_dots > profile.height_dots
+    if page_is_landscape != label_is_landscape:
         page = page.rotate(90, expand=True)
     label_size = (profile.width_dots, profile.height_dots)
     page.thumbnail(label_size, Image.Resampling.LANCZOS)

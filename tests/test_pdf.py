@@ -90,3 +90,16 @@ def test_preview_matches_every_zpl_field_and_uses_printer_media_settings(tmp_pat
         assert preview.getpixel((50, 1000)) == 0
         assert preview.tobytes() == bytes(rebuilt) == label_bitmap(gray).tobytes()
     assert "^MN" not in zpl and "^MT" not in zpl
+
+
+def test_fit_page_preserves_landscape_media_orientation(tmp_path):
+    from zebra_print.pdf import fit_page
+
+    source = Image.new("L", (400, 200), 255)
+    profile = profile_from_data({"host": "localhost", "dpi": 203, "media_id": "40x25"})
+
+    source_path = tmp_path / "landscape.png"
+    source.save(source_path)
+    fitted = fit_page(source_path, profile)
+
+    assert fitted.size == (320, 200)

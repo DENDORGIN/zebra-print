@@ -15,7 +15,8 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
 RUN python -m pip install --no-cache-dir . \
-    && mkdir -p /data/config/zebra-print /data/share/zebra-print/jobs \
+    && mkdir -p /data/config/zebra-print /data/share/zebra-print/jobs /data/share/zebra-print/templates \
+    && chmod 700 /data/share/zebra-print/templates \
     && chown -R zebra:zebra /data
 
 USER zebra

@@ -9,10 +9,47 @@ const app = fs.readFileSync(path.join(__dirname, "../src/zebra_print/static/app.
 const template = fs.readFileSync(path.join(__dirname, "../src/zebra_print/templates/index.html"), "utf8");
 const stylesheet = fs.readFileSync(path.join(__dirname, "../src/zebra_print/static/app.css"), "utf8");
 
-async function fixture(existingSessionStorage = null) {
+test("all locale catalogs have matching keys and interpolation parameters", () => {
+  const languages = ["en", "pl", "de", "fr", "es", "uk"];
+  const catalogs = languages.map((language) => JSON.parse(
+    fs.readFileSync(path.join(__dirname, "../src/zebra_print/static/i18n", language + ".json"), "utf8"),
+  ));
+  const keys = Object.keys(catalogs[0]).sort();
+  for (const catalog of catalogs.slice(1)) assert.deepEqual(Object.keys(catalog).sort(), keys);
+  for (const key of keys) {
+    const expected = [...catalogs[0][key].matchAll(/\{([A-Za-z0-9_]+)\}/g)].map((match) => match[1]).sort();
+    for (const catalog of catalogs.slice(1)) {
+      const actual = [...catalog[key].matchAll(/\{([A-Za-z0-9_]+)\}/g)].map((match) => match[1]).sort();
+      assert.deepEqual(actual, expected, `${key} placeholders`);
+    }
+  }
+});
+
+test("home page separates accessible print and layout tabs", () => {
+  assert.match(template, /role="tablist"/);
+  assert.match(template, /role="tab"/);
+  assert.match(template, /aria-controls="ready-panel"/);
+  assert.match(template, /aria-controls="templates-panel"/);
+  assert.match(template, /id="ready-template-add"/);
+  assert.match(template, /id="template-save-as"/);
+  assert.match(template, /id="editor-center"[^>]*type="button"[^>]*data-i18n="editor\.center"/);
+  assert.match(stylesheet, /@media \(max-width: 360px\) \{\s*\.editor-toolbar \{ display: grid; grid-template-columns: minmax\(0, 1fr\); \}\s*\.editor-toolbar button \{ width: 100%; \}/);
+  assert.doesNotMatch(template, /id="editor-prepare"/);
+});
+
+const MEDIA_DIMENSIONS = {
+  "100x150": [100, 150], "40x25": [40, 25], "32x25": [32, 25],
+  "57x43": [57, 43], "50x30": [50, 30],
+};
+
+async function fixture(existingSessionStorage = null, savedTemplates = []) {
   const elements = new Map();
   const requests = [];
-  const printer = { name: "Synthetic receiver", host: "127.0.0.1", port: 19010, dpi: 203, revision: "a" };
+  const templates = savedTemplates;
+  const printer = {
+    name: "Synthetic receiver", host: "127.0.0.1", port: 19010, dpi: 203,
+    media_id: "100x150", media_width_mm: 100, media_height_mm: 150, revision: "a",
+  };
   let activeElement = null;
   const savedSession = new Map();
   const sessionStorage = existingSessionStorage || {
@@ -26,6 +63,7 @@ async function fixture(existingSessionStorage = null) {
     return {
       selector, textContent: "", firstElementChild: {textContent: ""}, events: {}, files: [], children: [], attributes: {},
       content: selector.includes("printer-revision") ? "a" : "test-csrf", value: "", hidden: false, disabled: false,
+      isConnected: true,
       classList: {add() {}, remove() {}},
       querySelector(query) {
         if (query.startsWith("[data-queue-action=")) {
@@ -38,7 +76,12 @@ async function fixture(existingSessionStorage = null) {
       },
       replaceChildren(...children) { this.children = children; },
       appendChild(child) { this.children.push(child); return child; },
-      addEventListener(name, callback) { this.events[name] = callback; },
+      addEventListener(name, callback) {
+        this.events[name] = (...args) => {
+          if (name === "click" && !this.disabled) this.focus();
+          return callback(...args);
+        };
+      },
       setAttribute(name, value) { this.attributes[name] = value; },
       getAttribute(name) { return this.attributes[name] ?? (name === "aria-expanded" ? "false" : null); },
       focus() { activeElement = this; },
@@ -56,9 +99,17 @@ async function fixture(existingSessionStorage = null) {
     if (elements.has(selector)) return elements.get(selector);
     const item = makeElement(selector);
     if (selector === "#printer-settings") {
-      item.elements = {namedItem: (name) => element("#printer-" + name)};
+      item.elements = {namedItem: (name) => element(name === "media_id" ? "#printer-media" : "#printer-" + name)};
     }
     if (selector === "#language-select") item.value = "browser";
+    if (selector === "#printer-media") item.value = "40x25";
+    if (selector === "#editor-media") {
+      item.value = "40x25";
+      Object.defineProperty(item, "selectedOptions", {get() {
+        const [widthMm, heightMm] = MEDIA_DIMENSIONS[this.value] || [];
+        return [{dataset: {widthMm: String(widthMm), heightMm: String(heightMm)}}];
+      }});
+    }
     if (selector === "#connection-dot") item.attributes["data-configured"] = "false";
     elements.set(selector, item);
     return item;
@@ -78,7 +129,9 @@ async function fixture(existingSessionStorage = null) {
     clearTimeout,
     crypto: webcrypto,
     FormData: function() {
-      return {get: (name) => ({name: "Synthetic receiver", host: "127.0.0.1", port: "19010", dpi: "203"})[name]};
+      return {get: (name) => ({
+        name: "Synthetic receiver", host: "127.0.0.1", port: "19010", dpi: "203", media_id: "40x25",
+      })[name]};
     },
     fetch(url, options = {}) {
       if (url.startsWith("/i18n/")) {
@@ -86,8 +139,29 @@ async function fixture(existingSessionStorage = null) {
         const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, "../src/zebra_print/static/i18n", language + ".json"), "utf8"));
         return Promise.resolve({ok: true, json: async () => catalog});
       }
+      if (url === "/templates" && (!options.method || options.method === "GET")) {
+        return Promise.resolve({ok: true, json: async () => ({
+          templates: templates.map(({id, name, media_id, updated_at, elements}) => ({
+            id, name, media_id, updated_at, printable: Array.isArray(elements) && elements.length > 0,
+          })), errors: [],
+        })});
+      }
+      if (url.startsWith("/templates/") && options.method === "GET") {
+        const record = templates.find((item) => item.id === decodeURIComponent(url.split("/").at(-1)));
+        return Promise.resolve({ok: Boolean(record), status: record ? 200 : 404, json: async () => record || {}});
+      }
       return new Promise((resolve, reject) => {
-        requests.push({url, body: options.body, headers: options.headers || {}, respond(data, status = 200) {
+        requests.push({url, method: options.method || "GET", body: options.body, headers: options.headers || {}, respond(data, status = 200) {
+          if (url === "/templates" && options.method === "POST" && status < 300) {
+            templates.push(data);
+          } else if (url.startsWith("/templates/") && options.method === "PUT" && status < 300) {
+            const index = templates.findIndex((item) => item.id === data.id);
+            if (index >= 0) templates[index] = data;
+          } else if (url.startsWith("/templates/") && options.method === "DELETE" && status < 300) {
+            const id = url.split("/").at(-1);
+            const index = templates.findIndex((item) => item.id === id);
+            if (index >= 0) templates.splice(index, 1);
+          }
           resolve({ok: status >= 200 && status < 300, status, json: async () => data});
         }, reject});
       });
@@ -109,6 +183,7 @@ async function fixture(existingSessionStorage = null) {
   const prepared = (id, type = "zpl", pages = 1) => ({id, pages, type, printer, width_dots: 800, height_dots: 1200, dpi: 203});
   return {
     element, button, input, choose, chooseFiles, remove, prepared, requests, document, sessionStorage,
+    printer,
     dialog: element("#confirmation-dialog"),
     cancelConfirmation: element("#confirmation-cancel"),
     acceptConfirmation: element("#confirmation-accept"),
@@ -123,6 +198,9 @@ const batchPayload = (id, state, attempt, items) => ({
   attempt,
   items: items.map((item) => ({
     job_id: item.job_id,
+    template_id: item.template_id || null,
+    template_revision: item.template_revision || null,
+    printer: item.printer || null,
     type: item.type,
     pages: item.pages,
     copies: item.copies,
@@ -167,7 +245,7 @@ test("queue appends files in order, validates copies, and supports keyboard reor
   rows[0].children[1].children[3].events.click();
   assert.equal(ui.element("#queue-items").hidden, true);
   assert.equal(ui.element("#file-name").textContent, "first.pdf");
-  assert.match(ui.element("#queue-summary").textContent, /Файлів: 1/);
+  assert.match(ui.element("#queue-summary").textContent, /Позицій: 1/);
 
   ui.chooseFiles(...Array.from({length: 10}, (_, index) => ({
     name: `overflow-${index}.zpl`, contents: "^XA^XZ",
@@ -400,7 +478,7 @@ test("an expired server batch clears its ID and requires fresh preparation", asy
   newJobRequest.respond(ui.prepared("fresh-after-restart", "pdf", 1));
   await reprepare;
   assert.equal(ui.requests.filter((request) => request.url.endsWith("/start")).length, 1);
-  assert.equal(ui.element("#status").textContent, "Усі файли підготовлено. Перед продовженням перевірте принтер, порядок, кількість копій і відому кількість етикеток PDF.");
+  assert.equal(ui.element("#status").textContent, "Усі позиції черги підготовлено. Перед продовженням перевірте принтер, порядок, кількість копій і відому кількість етикеток PDF.");
 });
 
 test("an expired job in a retained batch preserves progress and replaces only pending items", async () => {
@@ -465,7 +543,7 @@ test("an expired job in a retained batch preserves progress and replaces only pe
   ]));
   await reprepare;
   assert.equal(ui.sessionStorage.getItem("zebra-print.batch"), batchId);
-  assert.equal(ui.element("#status").textContent, "Решту файлів підготовлено для поточного принтера. Перевірте чергу й підтвердьте її знову.");
+  assert.equal(ui.element("#status").textContent, "Решту позицій черги підготовлено для поточного принтера. Перевірте чергу й підтвердьте її знову.");
 
   const resumed = ui.button.events.click();
   ui.acceptConfirmation.events.click();
@@ -516,7 +594,7 @@ test("Escape cancels the confirmation", async () => {
   await preparing;
 
   assert.equal(ui.requests.length, 0);
-  assert.equal(ui.dialog.open, false);
+  assert.equal(Boolean(ui.dialog.open), false);
 });
 
 test("Tab and Shift+Tab wrap focus within the confirmation dialog", async () => {
@@ -692,4 +770,567 @@ test("switching locales preserves the prepared job, form values, and printer rev
   ui.requests[3].respond({state: "sent"});
   await sending;
   assert.match(ui.element("#status").textContent, /Übertragung abgeschlossen/);
+});
+
+test("accessible workflow tabs preserve the file queue and unsaved editor draft", async () => {
+  const ui = await fixture();
+  ui.choose("ready.pdf", "synthetic PDF");
+  const readyTab = ui.element("#ready-tab");
+  const templatesTab = ui.element("#templates-tab");
+  readyTab.events.keydown({key: "ArrowRight", preventDefault() { this.prevented = true; }});
+  assert.equal(readyTab.getAttribute("aria-selected"), "false");
+  assert.equal(templatesTab.getAttribute("aria-selected"), "true");
+  assert.equal(ui.element("#ready-panel").hidden, true);
+  assert.equal(ui.element("#templates-panel").hidden, false);
+
+  ui.element("#editor-add-qr").events.click();
+  const fieldset = ui.element("#editor-elements").children[0];
+  const value = fieldset.children[1].children[1];
+  value.value = "synthetic-qr-123";
+  value.events.input();
+  ui.element("#template-name").value = "Draft QR";
+  ui.element("#template-name").events.input();
+
+  readyTab.events.keydown({key: "ArrowRight", preventDefault() { this.prevented = true; }});
+  assert.equal(ui.element("#file-name").textContent, "ready.pdf");
+  templatesTab.events.keydown({key: "ArrowLeft", preventDefault() { this.prevented = true; }});
+  assert.equal(ui.element("#editor-elements").children[0].children[1].children[1].value, "synthetic-qr-123");
+  assert.equal(ui.element("#template-name").value, "Draft QR");
+  assert.equal(ui.requests.some((request) => ["/labels", "/batches"].includes(request.url)), false);
+});
+
+test("centering independently aligns every editor element to the selected media", async () => {
+  const saved = {
+    schema_version: 1, id: "centering-template", name: "Centering fixture", media_id: "57x43",
+    elements: [
+      {type: "qr", value: "synthetic-qr", x_mm: 1.1, y_mm: 1.3, width_mm: 20.2, height_mm: 15.4},
+      {type: "code128", value: "BOX-2048", x_mm: 8.4, y_mm: 9.2, width_mm: 47, height_mm: 8},
+    ],
+    created_at: "2026-12-25T12:00:00Z", updated_at: "2026-12-25T12:00:00Z",
+  };
+  const ui = await fixture(null, [saved]);
+  ui.element("#library-select").value = saved.id;
+  ui.element("#library-select").events.change();
+  await ui.element("#template-open").events.click();
+  const media = ui.element("#editor-media");
+  media.value = "57x43";
+  const fieldsets = ui.element("#editor-elements").children;
+  const readFields = (fieldset) => ({
+    type: fieldset.children[0].textContent,
+    value: fieldset.children[1].children[1].value,
+    x: fieldset.children[2].children[0].children[1].value,
+    y: fieldset.children[2].children[1].children[1].value,
+    width: fieldset.children[2].children[2].children[1].value,
+    height: fieldset.children[2].children[3].children[1].value,
+  });
+  const before = fieldsets.map(readFields);
+
+  ui.element("#editor-center").events.click();
+
+  const after = ui.element("#editor-elements").children.map(readFields);
+  assert.equal(after.length, 2);
+  assert.deepEqual(after.map(({type, value, width, height}) => ({type, value, width, height})),
+    before.map(({type, value, width, height}) => ({type, value, width, height})));
+  assert.deepEqual(after.map(({x, y}) => [Number(x), Number(y)]), [[18.4, 13.8], [5, 17.5]]);
+  for (const {x, y, width, height} of after) {
+    assert.ok(Math.abs(Number(x) + Number(width) / 2 - 28.5) <= 0.1);
+    assert.ok(Math.abs(Number(y) + Number(height) / 2 - 21.5) <= 0.1);
+    assert.ok(Number(x) >= 0 && Number(y) >= 0);
+    assert.ok(Number(x) + Number(width) <= 57 && Number(y) + Number(height) <= 43);
+  }
+  assert.equal(ui.element("#template-status").className, "status success");
+  assert.match(ui.element("#template-status").textContent, /центровано/i);
+  assert.equal(ui.requests.length, 0);
+
+  const replaceDraft = ui.element("#template-new").events.click();
+  assert.equal(ui.dialog.open, true);
+  ui.cancelConfirmation.events.click();
+  await replaceDraft;
+});
+
+test("centering rejects empty, invalid, and oversized geometry without partial changes", async () => {
+  const ui = await fixture();
+  ui.element("#templates-tab").events.click();
+  ui.element("#editor-center").events.click();
+  assert.equal(ui.element("#editor-elements").children.length, 0);
+  assert.equal(ui.element("#template-status").className, "status error");
+
+  ui.element("#editor-add-text").events.click();
+  ui.element("#editor-add-qr").events.click();
+  ui.element("#editor-media").value = "57x43";
+  const fieldsets = ui.element("#editor-elements").children;
+  const xInputs = fieldsets.map((fieldset) => fieldset.children[2].children[0].children[1]);
+  const yInputs = fieldsets.map((fieldset) => fieldset.children[2].children[1].children[1]);
+  const widthInputs = fieldsets.map((fieldset) => fieldset.children[2].children[2].children[1]);
+  const heightInputs = fieldsets.map((fieldset) => fieldset.children[2].children[3].children[1]);
+  xInputs.forEach((input, index) => { input.value = String(2 + index); });
+  yInputs.forEach((input, index) => { input.value = String(3 + index); });
+  widthInputs[0].value = "20";
+  heightInputs[0].value = "8";
+  widthInputs[1].value = "58";
+  heightInputs[1].value = "10";
+  const originalCoordinates = fieldsets.map((_, index) => [
+    xInputs[index].value, yInputs[index].value, widthInputs[index].value, heightInputs[index].value,
+  ]);
+
+  ui.element("#editor-center").events.click();
+  assert.deepEqual(fieldsets.map((_, index) => [
+    xInputs[index].value, yInputs[index].value, widthInputs[index].value, heightInputs[index].value,
+  ]), originalCoordinates);
+  assert.equal(ui.element("#template-status").className, "status error");
+  assert.match(ui.element("#template-status").textContent, /не вдалося центр|не вміщ/i);
+
+  widthInputs[1].value = "20";
+  xInputs[0].value = "";
+  const invalidCoordinates = fieldsets.map((_, index) => [
+    xInputs[index].value, yInputs[index].value, widthInputs[index].value, heightInputs[index].value,
+  ]);
+  ui.element("#editor-center").events.click();
+  assert.deepEqual(fieldsets.map((_, index) => [
+    xInputs[index].value, yInputs[index].value, widthInputs[index].value, heightInputs[index].value,
+  ]), invalidCoordinates);
+  assert.equal(ui.element("#template-status").className, "status error");
+});
+
+test("centering an already centered saved layout does not mark it dirty", async () => {
+  const saved = {
+    schema_version: 1, id: "already-centered", name: "Centered fixture", media_id: "40x25",
+    elements: [{type: "text", value: "synthetic", x_mm: 10, y_mm: 8.5, width_mm: 20, height_mm: 8}],
+    created_at: "2026-12-25T12:00:00Z", updated_at: "2026-12-25T12:00:00Z",
+  };
+  const ui = await fixture(null, [saved]);
+  ui.element("#library-select").value = saved.id;
+  ui.element("#library-select").events.change();
+  await ui.element("#template-open").events.click();
+
+  ui.element("#editor-center").events.click();
+  await ui.element("#template-new").events.click();
+
+  assert.equal(Boolean(ui.dialog.open), false);
+  assert.equal(ui.element("#template-name").value, "");
+  assert.equal(ui.element("#editor-elements").children.length, 0);
+});
+
+test("canceling template dialogs restores their opener or the active panel", async () => {
+  const saved = {
+    schema_version: 1, id: "legacy-template", name: "Saved layout", media_id: "40x25",
+    elements: [{type: "text", value: "synthetic", x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 8}],
+    created_at: "2026-12-25T12:00:00Z", updated_at: "2026-12-25T12:00:00Z",
+  };
+  const ui = await fixture(null, [saved]);
+  ui.element("#templates-tab").events.click();
+  ui.element("#editor-add-text").events.click();
+  ui.element("#template-name").value = "Unsaved draft";
+  ui.element("#template-name").events.input();
+
+  const newButton = ui.element("#template-new");
+  const discard = newButton.events.click();
+  assert.equal(ui.dialog.open, true);
+  ui.cancelConfirmation.events.click();
+  await discard;
+  await nextTurn();
+  assert.equal(ui.document.activeElement, newButton);
+
+  const discardedAgain = newButton.events.click();
+  newButton.isConnected = false;
+  ui.cancelConfirmation.events.click();
+  await discardedAgain;
+  await nextTurn();
+  assert.equal(ui.document.activeElement, ui.element("#templates-panel"));
+
+  ui.element("#library-select").value = saved.id;
+  ui.element("#library-select").events.change();
+  const deletion = ui.element("#template-delete").events.click();
+  ui.cancelConfirmation.events.click();
+  await deletion;
+  await nextTurn();
+  assert.equal(ui.document.activeElement, ui.element("#template-delete"));
+  assert.equal(ui.requests.some((request) => request.method === "DELETE"), false);
+});
+
+test("empty layouts cannot be saved and legacy empty drafts are editable but not printable", async () => {
+  const legacy = {
+    schema_version: 1, id: "empty-legacy", name: "Legacy empty draft", media_id: "40x25", elements: [],
+    created_at: "2026-12-25T12:00:00Z", updated_at: "2026-12-25T12:00:00Z",
+  };
+  const ui = await fixture(null, [legacy]);
+  assert.equal(ui.element("#library-select").children.some((option) => option.value === legacy.id), true);
+  assert.equal(ui.element("#ready-template-select").children.some((option) => option.value === legacy.id), false);
+
+  ui.element("#templates-tab").events.click();
+  ui.element("#library-select").value = legacy.id;
+  const opening = ui.element("#template-open").events.click();
+  await opening;
+  assert.equal(ui.element("#template-name").value, legacy.name);
+  assert.equal(ui.element("#editor-elements").children.length, 0);
+
+  ui.element("#template-name").value = "Still empty";
+  ui.element("#template-name").events.input();
+  await ui.element("#template-save").events.click();
+  await ui.element("#template-save-as").events.click();
+  assert.equal(ui.requests.length, 0);
+  assert.equal(ui.element("#template-status").className, "status error");
+  assert.match(ui.element("#template-status").textContent, /1.*20/);
+
+  ui.element("#editor-add-text").events.click();
+  const saving = ui.element("#template-save").events.click();
+  assert.equal(ui.requests.length, 1);
+  assert.equal(ui.requests[0].method, "PUT");
+  assert.equal(JSON.parse(ui.requests[0].body).elements.length, 1);
+  ui.requests[0].respond({...legacy, ...JSON.parse(ui.requests[0].body), updated_at: "2026-12-25T12:01:00Z"});
+  await saving;
+  assert.match(ui.element("#template-status").textContent, /Still empty/);
+});
+
+test("recovered template batches restore their source and actual printer media", async () => {
+  const template = {
+    schema_version: 1, id: "recovered-template", name: "Recovered layout", media_id: "50x30",
+    elements: [{type: "text", value: "synthetic", x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 8}],
+    created_at: "2026-12-25T12:00:00Z", updated_at: "2026-12-25T12:00:00Z",
+  };
+  const storage = {
+    getItem: (key) => key === "zebra-print.batch" ? "recovered-batch" : null,
+    setItem() {}, removeItem() {}, keys: () => ["zebra-print.batch"],
+  };
+  const ui = await fixture(storage, [template]);
+  Object.assign(ui.printer, {
+    media_id: "50x30", media_width_mm: 50, media_height_mm: 30, revision: "a",
+  });
+  const recovery = ui.requests.find((request) => request.url === "/batches/recovered-batch");
+  assert.ok(recovery);
+  recovery.respond(batchPayload("recovered-batch", "profile_changed", 1, [{
+    job_id: "old-template-job", type: "label", pages: 1, copies: 3, sent: 1,
+    template_id: template.id,
+    template_revision: "a".repeat(64),
+    printer: {...ui.printer, media_id: "40x25", media_width_mm: 40, media_height_mm: 25, revision: "old-revision"},
+  }]));
+  await nextTurn();
+
+  const reprepare = ui.button.events.click();
+  const preparation = ui.requests.find((request) => request.url === "/labels");
+  assert.ok(preparation);
+  assert.deepEqual(JSON.parse(preparation.body), {
+    template_id: template.id, template_revision: "a".repeat(64),
+  });
+  preparation.respond(ui.prepared("replacement-template-job", "label"), 201);
+  await nextTurn();
+  const replacement = ui.requests.find((request) => request.url === "/batches/recovered-batch/replace");
+  assert.ok(replacement);
+  assert.deepEqual(JSON.parse(replacement.body), {items: [{index: 0, job_id: "replacement-template-job"}]});
+  replacement.respond(batchPayload("recovered-batch", "ready", 1, [{
+    job_id: "replacement-template-job", type: "label", pages: 1, copies: 3, sent: 1,
+    template_id: template.id, template_revision: "a".repeat(64), printer: {...ui.printer},
+  }]));
+  await reprepare;
+
+  const confirmation = ui.button.events.click();
+  assert.equal(ui.dialog.open, true);
+  assert.match(ui.element("#confirmation-file").textContent, /50 × 30 мм/);
+  assert.doesNotMatch(ui.element("#confirmation-description").textContent, /\{(?:width|height)\}/);
+  ui.acceptConfirmation.events.click();
+  await nextTurn();
+  const start = ui.requests.find((request) => request.url === "/batches/recovered-batch/start");
+  assert.ok(start);
+  assert.deepEqual(JSON.parse(start.body), {attempt: 2});
+  start.respond(batchPayload("recovered-batch", "sent", 2, [{
+    job_id: "replacement-template-job", type: "label", pages: 1, copies: 3, sent: 3,
+    template_id: template.id, template_revision: "a".repeat(64), printer: {...ui.printer}, state: "sent",
+  }]));
+  await confirmation;
+});
+
+test("template revision conflicts can be explicitly canceled before starting a fresh queue", async () => {
+  assert.match(template, /id="discard-batch"/);
+  const updatedTemplate = {
+    schema_version: 1, id: "edited-template", name: "Updated layout", media_id: "50x30",
+    elements: [{type: "text", value: "new content", x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 8}],
+    created_at: "2026-12-25T12:00:00Z", updated_at: "2026-12-25T12:05:00Z",
+  };
+  let storedBatchId = "template-conflict-batch";
+  const storage = {
+    getItem: (key) => key === "zebra-print.batch" ? storedBatchId : null,
+    setItem(key, value) { if (key === "zebra-print.batch") storedBatchId = value; },
+    removeItem(key) { if (key === "zebra-print.batch") storedBatchId = null; },
+    keys: () => storedBatchId ? ["zebra-print.batch"] : [],
+  };
+  const ui = await fixture(storage, [updatedTemplate]);
+  const recovery = ui.requests.find((request) => request.url === "/batches/template-conflict-batch");
+  recovery.respond(batchPayload("template-conflict-batch", "profile_changed", 1, [{
+    job_id: "old-template-job", type: "label", pages: 1, copies: 2, sent: 1,
+    template_id: updatedTemplate.id, template_revision: "c".repeat(64), printer: {...ui.printer},
+  }]));
+  await nextTurn();
+
+  const reprepare = ui.button.events.click();
+  const preparation = ui.requests.find((request) => request.url === "/labels");
+  assert.deepEqual(JSON.parse(preparation.body), {
+    template_id: updatedTemplate.id, template_revision: "c".repeat(64),
+  });
+  preparation.respond({error: "Layout changed", error_code: "error.template_changed"}, 409);
+  await reprepare;
+  assert.match(ui.element("#status").textContent, /Скасуйте чергу/);
+  assert.equal(ui.element("#discard-batch").hidden, false);
+
+  const cancel = ui.element("#discard-batch").events.click();
+  assert.equal(ui.dialog.open, true);
+  ui.acceptConfirmation.events.click();
+  await nextTurn();
+  const discard = ui.requests.find((request) => request.url === "/batches/template-conflict-batch/discard");
+  assert.ok(discard);
+  discard.respond({ok: true});
+  await cancel;
+  assert.equal(storedBatchId, null);
+
+  ui.element("#ready-template-select").value = updatedTemplate.id;
+  ui.element("#ready-template-select").events.change();
+  ui.element("#ready-template-add").events.click();
+  assert.equal(ui.element("#file-name").textContent, updatedTemplate.name);
+  assert.match(ui.element("#queue-summary").textContent, /Позицій: 1/);
+});
+
+test("completed saved-layout queues allow the next queue but lock during sending and unknown results", async () => {
+  const template = {
+    schema_version: 1, id: "repeat-template", name: "Repeat layout", media_id: "50x30",
+    elements: [{type: "text", value: "synthetic", x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 8}],
+    created_at: "2026-12-25T12:00:00Z", updated_at: "2026-12-25T12:00:00Z",
+  };
+  const ui = await fixture(null, [template]);
+  Object.assign(ui.printer, {media_id: "50x30", media_width_mm: 50, media_height_mm: 30});
+  ui.element("#ready-template-select").value = template.id;
+  ui.element("#ready-template-add").events.click();
+
+  const preparing = ui.button.events.click();
+  ui.requests[0].respond(ui.prepared("first-template-job", "label"), 201);
+  await preparing;
+  const printing = ui.button.events.click();
+  assert.match(ui.element("#confirmation-file").textContent, /50 × 30 мм/);
+  assert.doesNotMatch(ui.element("#confirmation-description").textContent, /\{(?:width|height)\}/);
+  ui.acceptConfirmation.events.click();
+  await nextTurn();
+  const firstBatchId = JSON.parse(ui.requests[1].body).id;
+  ui.requests[1].respond(batchPayload(firstBatchId, "ready", 0, [{
+    job_id: "first-template-job", type: "label", pages: 1, copies: 1,
+    template_id: template.id, printer: {...ui.printer},
+  }]));
+  await nextTurn();
+  assert.equal(ui.requests[2].url, `/batches/${firstBatchId}/start`);
+  assert.equal(ui.element("#ready-template-add").disabled, true);
+  assert.equal(ui.element("#discard-batch").hidden, true);
+  ui.element("#ready-template-add").events.click();
+  assert.equal(ui.element("#file-name").textContent, template.name);
+  ui.requests[2].respond({
+    error: "unknown", error_code: "error.send_unknown", state: "unknown",
+    batch: batchPayload(firstBatchId, "unknown", 1, [{
+      job_id: "first-template-job", type: "label", pages: 1, copies: 1, unknown: true,
+      template_id: template.id, printer: {...ui.printer}, state: "unknown",
+    }]),
+  }, 503);
+  await printing;
+  assert.equal(ui.element("#ready-template-add").disabled, true);
+  assert.equal(ui.element("#discard-batch").hidden, true);
+  ui.element("#ready-template-add").events.click();
+  assert.equal(ui.element("#file-name").textContent, template.name);
+
+  const skip = ui.element("#skip-unknown").events.click();
+  ui.acceptConfirmation.events.click();
+  await nextTurn();
+  assert.equal(ui.requests[3].url, `/batches/${firstBatchId}/start`);
+  ui.requests[3].respond(batchPayload(firstBatchId, "sent", 2, [{
+    job_id: "first-template-job", type: "label", pages: 1, copies: 1, skipped: 1,
+    template_id: template.id, printer: {...ui.printer}, state: "skipped",
+  }]));
+  await skip;
+
+  assert.equal(ui.element("#ready-template-add").disabled, false);
+  ui.element("#ready-template-add").events.click();
+  assert.equal(ui.element("#queue-items").children.length, 0);
+  assert.equal(ui.element("#file-name").textContent, template.name);
+  assert.equal(ui.sessionStorage.getItem("zebra-print.batch"), null);
+  const nextPreparation = ui.button.events.click();
+  ui.requests[4].respond(ui.prepared("second-template-job", "label"), 201);
+  await nextPreparation;
+  const nextPrint = ui.button.events.click();
+  ui.acceptConfirmation.events.click();
+  await nextTurn();
+  const secondBatchId = JSON.parse(ui.requests[5].body).id;
+  assert.notEqual(secondBatchId, firstBatchId);
+  ui.requests[5].respond(batchPayload(secondBatchId, "ready", 0, [{
+    job_id: "second-template-job", type: "label", pages: 1, copies: 1,
+    template_id: template.id, printer: {...ui.printer},
+  }]));
+  await nextTurn();
+  assert.equal(ui.requests[6].url, `/batches/${secondBatchId}/start`);
+  ui.requests[6].respond(batchPayload(secondBatchId, "sent", 1, [{
+    job_id: "second-template-job", type: "label", pages: 1, copies: 1, sent: 1,
+    template_id: template.id, printer: {...ui.printer}, state: "sent",
+  }]));
+  await nextPrint;
+});
+
+test("completed ten-item template queues clear before applying the queue limit", async () => {
+  const template = {
+    schema_version: 1, id: "ten-queue-template", name: "Next layout", media_id: "50x30",
+    elements: [{type: "text", value: "synthetic", x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 8}],
+    created_at: "2026-12-25T12:00:00Z", updated_at: "2026-12-25T12:00:00Z",
+  };
+  let storedBatchId = "completed-ten-item-batch";
+  const storage = {
+    getItem: (key) => key === "zebra-print.batch" ? storedBatchId : null,
+    setItem(key, value) { if (key === "zebra-print.batch") storedBatchId = value; },
+    removeItem(key) { if (key === "zebra-print.batch") storedBatchId = null; },
+    keys: () => storedBatchId ? ["zebra-print.batch"] : [],
+  };
+  const ui = await fixture(storage, [template]);
+  const recovery = ui.requests.find((request) => request.url === "/batches/completed-ten-item-batch");
+  recovery.respond(batchPayload("completed-ten-item-batch", "sent", 1, Array.from({length: 10}, (_, index) => ({
+    job_id: `sent-job-${index}`, type: "label", pages: 1, copies: 1, sent: 1, template_id: template.id,
+    template_revision: "b".repeat(64), printer: {...ui.printer}, state: "sent",
+  }))));
+  await nextTurn();
+
+  const addButton = ui.element("#ready-template-add");
+  ui.element("#ready-template-select").value = template.id;
+  ui.element("#ready-template-select").events.change();
+  assert.equal(addButton.disabled, false);
+  addButton.events.click();
+  assert.equal(ui.element("#file-name").textContent, template.name);
+  assert.match(ui.element("#queue-summary").textContent, /Позицій: 1/);
+  assert.equal(storedBatchId, null);
+});
+
+test("queue confirmation uses the printer for unfinished items only", async () => {
+  const storage = {
+    getItem: (key) => key === "zebra-print.batch" ? "partially-sent-batch" : null,
+    setItem() {}, removeItem() {}, keys: () => ["zebra-print.batch"],
+  };
+  const ui = await fixture(storage);
+  const completedPrinter = {
+    name: "Previous printer", host: "127.0.0.1", port: 19010, dpi: 203,
+    media_id: "40x25", media_width_mm: 40, media_height_mm: 25, revision: "old",
+  };
+  const pendingPrinter = {
+    name: "Current printer", host: "127.0.0.1", port: 19011, dpi: 300,
+    media_id: "50x30", media_width_mm: 50, media_height_mm: 30, revision: "new",
+  };
+  const recovery = ui.requests.find((request) => request.url === "/batches/partially-sent-batch");
+  recovery.respond(batchPayload("partially-sent-batch", "ready", 2, [
+    {job_id: "finished", type: "label", pages: 1, copies: 1, sent: 1, printer: completedPrinter, state: "sent"},
+    {job_id: "remaining", type: "label", pages: 1, copies: 2, sent: 1, printer: pendingPrinter},
+  ]));
+  await nextTurn();
+
+  const confirmation = ui.button.events.click();
+  assert.match(ui.element("#confirmation-file").textContent, /Current printer.*300 dpi.*50 × 30 мм/);
+  assert.doesNotMatch(ui.element("#confirmation-file").textContent, /Previous printer|203 dpi|40 × 25 мм/);
+  ui.cancelConfirmation.events.click();
+  await confirmation;
+});
+
+test("saved layouts are prepared in the ready tab and require normal print confirmation", async () => {
+  const ui = await fixture();
+  ui.element("#templates-tab").events.click();
+  ui.element("#editor-add-qr").events.click();
+  const fieldset = ui.element("#editor-elements").children[0];
+  const value = fieldset.children[1].children[1];
+  value.value = "synthetic-qr-123";
+  value.events.input();
+  ui.element("#template-name").value = "Saved QR";
+  ui.element("#template-name").events.input();
+
+  const saving = ui.element("#template-save").events.click();
+  assert.equal(ui.requests[0].method, "POST");
+  assert.equal(ui.requests[0].url, "/templates");
+  assert.equal(ui.requests[0].headers["X-CSRF-Token"], "test-csrf");
+  assert.equal(JSON.parse(ui.requests[0].body).media_id, "40x25");
+  const templateRecord = {
+    schema_version: 1, id: "template-1", name: "Saved QR", media_id: "40x25",
+    elements: [{type: "qr", value: "synthetic-qr-123", x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 20}],
+    created_at: "2026-12-25T12:00:00Z", updated_at: "2026-12-25T12:00:00Z",
+  };
+  ui.requests[0].respond(templateRecord, 201);
+  await saving;
+  assert.equal(ui.requests.some((request) => request.url === "/labels" || request.url === "/batches"), false);
+
+  ui.element("#ready-tab").events.click();
+  ui.element("#ready-template-select").value = templateRecord.id;
+  ui.element("#ready-template-select").events.change();
+  ui.element("#ready-template-add").events.click();
+  assert.equal(ui.element("#file-name").textContent, "Saved QR");
+  assert.equal(ui.element("#remove-file").getAttribute("aria-label"), "Прибрати позицію 1");
+  const preparing = ui.button.events.click();
+  assert.equal(ui.requests[1].url, "/labels");
+  assert.equal(ui.requests[1].headers["X-Printer-Revision"], "a");
+  assert.deepEqual(JSON.parse(ui.requests[1].body), {template_id: "template-1"});
+  ui.requests[1].respond(ui.prepared("template-job", "label"), 201);
+  await preparing;
+  assert.equal(ui.element("#preview-section").hidden, false);
+  assert.equal(ui.element("#preview-pages").children.length, 1);
+
+  const confirmation = ui.button.events.click();
+  assert.equal(ui.dialog.open, true);
+  assert.equal(ui.requests.length, 2);
+  ui.cancelConfirmation.events.click();
+  await confirmation;
+  assert.equal(ui.requests.some((request) => request.url.includes("/print")), false);
+});
+
+test("template library opens and renames a saved layout, duplicates it, and confirms deletion", async () => {
+  const ui = await fixture();
+  ui.element("#templates-tab").events.click();
+  ui.element("#editor-add-text").events.click();
+  const fieldset = ui.element("#editor-elements").children[0];
+  fieldset.children[1].children[1].value = "synthetic value";
+  ui.element("#template-name").value = "Original";
+
+  const created = {
+    schema_version: 1, id: "template-original", name: "Original", media_id: "40x25",
+    elements: [{type: "text", value: "synthetic value", x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 8}],
+    created_at: "2026-12-25T12:00:00Z", updated_at: "2026-12-25T12:00:00Z",
+  };
+  const creating = ui.element("#template-save").events.click();
+  ui.requests[0].respond(created, 201);
+  await creating;
+  ui.element("#library-select").value = created.id;
+  const opening = ui.element("#template-open").events.click();
+  await opening;
+  assert.equal(ui.element("#template-name").value, "Original");
+
+  ui.element("#template-name").value = "Renamed";
+  ui.element("#template-name").events.input();
+  const updating = ui.element("#template-save").events.click();
+  assert.equal(ui.requests[1].method, "PUT");
+  ui.requests[1].respond({...created, name: "Renamed", updated_at: "2026-12-25T12:01:00Z"});
+  await updating;
+  assert.equal(ui.element("#template-name").value, "Renamed");
+
+  const duplicating = ui.element("#template-save-as").events.click();
+  assert.equal(ui.requests[2].method, "POST");
+  ui.requests[2].respond({...created, id: "template-copy", name: "Renamed"}, 201);
+  await duplicating;
+  ui.element("#library-select").value = "template-copy";
+  const removing = ui.element("#template-delete").events.click();
+  assert.equal(ui.dialog.open, true);
+  ui.acceptConfirmation.events.click();
+  await Promise.resolve();
+  const deletion = ui.requests[3];
+  assert.equal(deletion.method, "DELETE");
+  deletion.respond({deleted: true});
+  await removing;
+  assert.equal(ui.element("#template-name").value, "Renamed");
+});
+
+test("printer settings submit the selected media id", async () => {
+  const ui = await fixture();
+  const saving = ui.element("#printer-settings").events.submit({preventDefault() {}});
+
+  assert.equal(ui.requests[0].url, "/settings/printer");
+  assert.equal(JSON.parse(ui.requests[0].body).media_id, "40x25");
+  ui.requests[0].respond({
+    printer: {
+      ...ui.prepared("unused").printer,
+      media_id: "40x25", media_width_mm: 40, media_height_mm: 25, revision: "b",
+    },
+  });
+  await saving;
+  assert.equal(ui.element("#printer-media").value, "40x25");
 });

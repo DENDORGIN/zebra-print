@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from zebra_print.jobs import MAX_UPLOAD_BYTES, JobStore, PrintBatch, PrintJob
+from zebra_print.label_editor import preview_bytes, render_label
 from zebra_print.i18n import (
     SUPPORTED_LANGUAGES,
     LocalizedOverflowError,
@@ -26,7 +27,8 @@ from zebra_print.i18n import (
     translate,
 )
 from zebra_print.pdf import convert_pdf
-from zebra_print.profiles import PrinterProfile, config_path, load_profile, profile_from_data, save_profile
+from zebra_print.profiles import MEDIA_PROFILES, PrinterProfile, config_path, load_profile, profile_from_data, save_profile
+from zebra_print.templates import MAX_TEMPLATE_BYTES, TemplateStore, template_content_revision
 
 logger = logging.getLogger("zebra_print")
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
@@ -37,15 +39,30 @@ def _read_static(name: str) -> bytes:
 
 
 def _printer_payload(profile: PrinterProfile, revision: str) -> dict[str, object]:
-    return {"name": profile.name, "host": profile.host, "port": profile.port, "dpi": profile.dpi,
-            "revision": revision}
+    return {
+        "name": profile.name,
+        "host": profile.host,
+        "port": profile.port,
+        "dpi": profile.dpi,
+        "media_id": profile.media_id,
+        "media_width_mm": profile.media_width_mm,
+        "media_height_mm": profile.media_height_mm,
+        "media_orientation": profile.media_orientation,
+        "revision": revision,
+    }
 
 
 class LocalPrintServer(ThreadingHTTPServer):
     daemon_threads = False
     request_queue_size = 8
 
-    def __init__(self, address: tuple[str, int], config: Path, workdir: Path) -> None:
+    def __init__(
+        self,
+        address: tuple[str, int],
+        config: Path,
+        workdir: Path,
+        template_dir: Path | None = None,
+    ) -> None:
         super().__init__(address, PrintHandler)
         try:
             self.profile = load_profile(config)
@@ -54,6 +71,11 @@ class LocalPrintServer(ThreadingHTTPServer):
             super().server_close()
             raise
         self.config_path = config
+        self.template_store: TemplateStore | None = None
+        try:
+            self.template_store = TemplateStore(template_dir or workdir.parent / "templates")
+        except OSError as exc:
+            logger.warning("template storage unavailable error_type=%s", type(exc).__name__)
         self.profile_revision = secrets.token_urlsafe(24) if self.profile else ""
         self.sessions: dict[str, tuple[str, float]] = {}
         self.session_lock = threading.Lock()
@@ -151,12 +173,12 @@ class PrintHandler(BaseHTTPRequestHandler):
             payload.update(fields)
         self._json(status, payload)
 
-    def _json_body(self) -> dict[str, object] | None:
+    def _json_body(self, max_bytes: int = 16 * 1024) -> dict[str, object] | None:
         content_type = self.headers.get("Content-Type", "")
         if not content_type.startswith("application/json"):
             return None
         length = self._content_length()
-        if length is None or length > 16 * 1024:
+        if length is None or length > max_bytes:
             return None
         try:
             value = json.loads(self.rfile.read(length))
@@ -250,6 +272,9 @@ class PrintHandler(BaseHTTPRequestHandler):
                 )
                 items.append({
                     "job_id": item.job_id,
+                    "template_id": item.template_id,
+                    "template_revision": item.template_revision or None,
+                    "printer": _printer_payload(item.profile, item.profile_revision) if item.profile else None,
                     "type": item.file_type,
                     "pages": item.page_count,
                     "copies": item.copies,
@@ -278,6 +303,22 @@ class PrintHandler(BaseHTTPRequestHandler):
             fields={"printer": _printer_payload(profile, revision) if profile else None},
         )
 
+    def _template_error(self, exc: LocalizedValueError) -> None:
+        status = 400
+        if exc.key == "error.template_not_found":
+            status = HTTPStatus.NOT_FOUND
+        elif exc.key in {
+            "error.template_corrupt", "error.template_version_unknown", "error.template_library_full",
+            "error.template_media_mismatch", "error.template_changed",
+        }:
+            status = HTTPStatus.CONFLICT
+        self._error(status, exc.key, params=exc.params)
+
+    def _template_store_unavailable(self, exc: OSError | None = None) -> None:
+        if exc:
+            logger.warning("template storage unavailable error_type=%s", type(exc).__name__)
+        self._error(HTTPStatus.SERVICE_UNAVAILABLE, "error.template_storage_failed")
+
     def do_GET(self) -> None:
         if not self._host_allowed():
             self._error(HTTPStatus.BAD_REQUEST, "error.host_not_allowed")
@@ -300,6 +341,39 @@ class PrintHandler(BaseHTTPRequestHandler):
                 return
             body = json.dumps(catalog(language), ensure_ascii=False).encode("utf-8")
             self._send(200, body, "application/json; charset=utf-8")
+            return
+        if path == "/templates" or path.startswith("/templates/"):
+            token, _, _ = self._session()
+            if not token:
+                self._error(HTTPStatus.FORBIDDEN, "error.request_rejected")
+                return
+            if self.server.template_store is None:
+                self._template_store_unavailable()
+                return
+            try:
+                if path == "/templates":
+                    templates, errors = self.server.template_store.list_templates()
+                    summaries = [
+                        {
+                            "id": template["id"],
+                            "name": template["name"],
+                            "media_id": template["media_id"],
+                            "updated_at": template["updated_at"],
+                            "printable": bool(template["elements"]),
+                        }
+                        for template in templates
+                    ]
+                    self._json(HTTPStatus.OK, {"templates": summaries, "errors": errors})
+                    return
+                pieces = path.strip("/").split("/")
+                if len(pieces) == 2:
+                    self._json(HTTPStatus.OK, self.server.template_store.get(pieces[1]))
+                    return
+                self._error(HTTPStatus.NOT_FOUND, "error.template_not_found")
+            except LocalizedValueError as exc:
+                self._template_error(exc)
+            except OSError as exc:
+                self._template_store_unavailable(exc)
             return
         if path == "/":
             language = self._language()
@@ -325,6 +399,15 @@ class PrintHandler(BaseHTTPRequestHandler):
             page = page.replace(
                 f'value="{selected_dpi}">', f'value="{selected_dpi}" selected>'
             )
+            selected_media = profile.media_id if profile else "100x150"
+            media_options = "".join(
+                f'<option value="{media.identifier}" data-width-mm="{media.width_mm}" '
+                f'data-height-mm="{media.height_mm}"{" selected" if media.identifier == selected_media else ""}>'
+                f'{media.name}</option>'
+                for media in MEDIA_PROFILES
+            )
+            page = page.replace("__MEDIA_OPTIONS__", media_options)
+            page = page.replace("__EDITOR_MEDIA_OPTIONS__", media_options)
             page = page.replace("__PROFILE_CLASS__", "" if profile else "offline")
             page = page.replace("__PROFILE_CONFIGURED__", "true" if profile else "false")
             page = page.replace(
@@ -382,6 +465,24 @@ class PrintHandler(BaseHTTPRequestHandler):
             self._error(403, "error.request_rejected")
             return
         path = urlsplit(self.path).path
+        if path == "/templates":
+            if self.server.template_store is None:
+                self._template_store_unavailable()
+                return
+            data = self._json_body(MAX_TEMPLATE_BYTES)
+            if data is None:
+                self._error(400, "error.template_invalid")
+                return
+            try:
+                template = self.server.template_store.create(data)
+            except LocalizedValueError as exc:
+                self._template_error(exc)
+                return
+            except OSError as exc:
+                self._template_store_unavailable(exc)
+                return
+            self._json(HTTPStatus.CREATED, template)
+            return
         if path == "/settings/language":
             data = self._json_body()
             language = data.get("language") if data is not None else object()
@@ -417,6 +518,9 @@ class PrintHandler(BaseHTTPRequestHandler):
                 self._error(400, "error.printer_save_failed")
                 return
             self._json(200, {"ok": True, "name": profile.name, "dpi": profile.dpi, "printer": printer})
+            return
+        if path == "/labels":
+            self._create_label_job(token)
             return
         if path == "/jobs":
             self._create_job(token)
@@ -492,6 +596,8 @@ class PrintHandler(BaseHTTPRequestHandler):
                     self._json(200, self._batch_payload(batch))
                 elif state == "profile_changed":
                     self._profile_changed()
+                elif state == "template_changed":
+                    self._error(409, "error.template_changed", state=state)
                 elif state == "expired":
                     self._error(404, "error.job_expired", state=state)
                 else:
@@ -562,12 +668,143 @@ class PrintHandler(BaseHTTPRequestHandler):
             return
         self._error(404, "error.page_not_found")
 
+    def do_PUT(self) -> None:
+        token = self._authorize_change()
+        if token is None:
+            self._error(HTTPStatus.FORBIDDEN, "error.request_rejected")
+            return
+        pieces = urlsplit(self.path).path.strip("/").split("/")
+        if len(pieces) != 2 or pieces[0] != "templates":
+            self._error(HTTPStatus.NOT_FOUND, "error.page_not_found")
+            return
+        if self.server.template_store is None:
+            self._template_store_unavailable()
+            return
+        data = self._json_body(MAX_TEMPLATE_BYTES)
+        if data is None:
+            self._error(HTTPStatus.BAD_REQUEST, "error.template_invalid")
+            return
+        try:
+            template = self.server.template_store.update(pieces[1], data)
+        except LocalizedValueError as exc:
+            self._template_error(exc)
+            return
+        except OSError as exc:
+            self._template_store_unavailable(exc)
+            return
+        self._json(HTTPStatus.OK, template)
+
+    def do_DELETE(self) -> None:
+        token = self._authorize_change()
+        if token is None:
+            self._error(HTTPStatus.FORBIDDEN, "error.request_rejected")
+            return
+        pieces = urlsplit(self.path).path.strip("/").split("/")
+        if len(pieces) != 2 or pieces[0] != "templates":
+            self._error(HTTPStatus.NOT_FOUND, "error.page_not_found")
+            return
+        if self.server.template_store is None:
+            self._template_store_unavailable()
+            return
+        try:
+            self.server.template_store.delete(pieces[1])
+        except LocalizedValueError as exc:
+            self._template_error(exc)
+            return
+        except OSError as exc:
+            self._template_store_unavailable(exc)
+            return
+        self._json(HTTPStatus.OK, {"deleted": True})
+
     def _create_job(self, token: str) -> None:
         if not self.server.upload_lock.acquire(blocking=False):
             self._error(429, "error.concurrent_job")
             return
         try:
             self._prepare_job(token)
+        finally:
+            self.server.upload_lock.release()
+
+    def _create_label_job(self, token: str) -> None:
+        if not self.server.upload_lock.acquire(blocking=False):
+            self._error(429, "error.concurrent_job")
+            return
+        try:
+            data = self._json_body()
+            if data is None:
+                self._error(400, "error.layout_invalid", params={"max": 20})
+                return
+            profile, revision = self.server.profile_snapshot()
+            if not profile:
+                self._error(409, "error.configure_printer")
+                return
+            if self.headers.get("X-Printer-Revision") != revision:
+                self._profile_changed()
+                return
+            try:
+                elements = data.get("elements")
+                template_id = None
+                template_revision = ""
+                if "template_id" in data:
+                    allowed_fields = {"template_id", "template_revision"}
+                    if (
+                        not isinstance(data["template_id"], str)
+                        or set(data) not in ({"template_id"}, allowed_fields)
+                        or ("template_revision" in data and (
+                            not isinstance(data["template_revision"], str)
+                            or not re.fullmatch(r"[0-9a-f]{64}", data["template_revision"])
+                        ))
+                    ):
+                        self._error(400, "error.template_invalid")
+                        return
+                    if self.server.template_store is None:
+                        self._template_store_unavailable()
+                        return
+                    template_id = data["template_id"]
+                    template = self.server.template_store.get(template_id)
+                    template_revision = template_content_revision(template)
+                    if "template_revision" in data and data["template_revision"] != template_revision:
+                        raise LocalizedValueError("error.template_changed")
+                    if template["media_id"] != profile.media_id:
+                        raise LocalizedValueError("error.template_media_mismatch")
+                    elements = template["elements"]
+                elif set(data) != {"elements"}:
+                    self._error(400, "error.layout_invalid", params={"max": 20})
+                    return
+                image, zpl = render_label(elements, profile)
+                job = self.server.job_store.create(
+                    token,
+                    profile,
+                    "designed-label.zpl",
+                    "label",
+                    zpl,
+                    lambda *_: 1,
+                    profile_revision=revision,
+                    preview=preview_bytes(image),
+                    template_id=template_id,
+                    template_revision=template_revision,
+                )
+            except LocalizedOverflowError as exc:
+                self._error(429, exc.key, params=exc.params)
+                return
+            except OverflowError:
+                self._error(429, "error.job_storage_full")
+                return
+            except LocalizedValueError as exc:
+                if exc.key.startswith("error.template_"):
+                    self._template_error(exc)
+                else:
+                    self._error(400, exc.key, params=exc.params)
+                return
+            except (ValueError, OSError) as exc:
+                logger.warning("label preparation failed error_type=%s", type(exc).__name__)
+                self._error(400, "error.label_render_failed")
+                return
+            except Exception:
+                logger.exception("unexpected label preparation failure")
+                self._error(500, "error.label_render_failed")
+                return
+            self._json(201, self._job_payload(job))
         finally:
             self.server.upload_lock.release()
 
@@ -647,7 +884,8 @@ def run(host: str = "127.0.0.1", port: int = 8765) -> None:
         raise ValueError("Інтерфейс Zebra Print приймає локальні підключення.")
     base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
     workdir = Path(os.environ.get("ZEBRA_PRINT_WORKDIR", base / "zebra-print" / "jobs"))
-    server = LocalPrintServer((host, port), config_path(), workdir)
+    template_dir = Path(os.environ.get("ZEBRA_PRINT_TEMPLATE_DIR", base / "zebra-print" / "templates"))
+    server = LocalPrintServer((host, port), config_path(), workdir, template_dir)
     logger.info("Zebra Print listening at http://%s:%s", host, port)
     try:
         server.serve_forever()

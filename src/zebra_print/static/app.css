@@ -29,7 +29,34 @@ button { cursor: pointer; }
 h1, h2, h3, p { margin-top: 0; }
 h1 { margin-bottom: 9px; font: 800 32px "Segoe UI", sans-serif; letter-spacing: -1.35px; }
 .intro-copy { margin-bottom: 0; color: var(--muted); font-size: 13px; }
+.workflow-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; margin-bottom: 14px; }
+.workflow-tab { min-width: 0; min-height: 42px; padding: 8px; border: 1px solid #dce2eb; border-radius: 7px; color: #536078; background: white; font-size: 11px; font-weight: 700; }
+.workflow-tab[aria-selected="true"] { border-color: var(--blue); color: white; background: var(--blue); }
+.workflow-tab:focus-visible, .workflow-panel:focus-visible { outline: 3px solid #2058d555; outline-offset: 3px; }
+.workflow-panel { min-width: 0; }
 .workspace { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(290px, .85fr); gap: 20px; align-items: start; }
+.editor-panel { margin-top: 20px; }
+.template-library, .template-queue-controls { display: grid; gap: 7px; min-width: 0; }
+.template-library > label, .template-queue-controls > label, .template-editor-fields > label { color: #576171; font-size: 10px; font-weight: 600; }
+.template-control-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; min-width: 0; }
+.template-control-row select, .template-editor-fields input, .template-editor-fields select { width: 100%; min-width: 0; min-height: 36px; padding: 0 9px; border: 1px solid #e0e4ea; border-radius: 6px; color: var(--ink); background: white; font-size: 11px; }
+.template-control-row .secondary-button { padding: 0 10px; }
+.template-editor-fields { display: grid; gap: 7px; margin-top: 16px; }
+.template-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.template-actions .secondary-button { padding: 0 11px; }
+.template-queue-controls { margin-top: 14px; }
+.template-queue-controls .status { margin-top: 0; }
+.editor-toolbar { display: flex; flex-wrap: wrap; gap: 8px; }
+.editor-toolbar button { min-height: 36px; padding: 0 11px; }
+.editor-empty { margin: 14px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.editor-elements { display: grid; gap: 10px; margin-top: 12px; }
+.editor-element { min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.editor-element legend { padding: 0 5px; color: var(--ink); font-size: 11px; font-weight: 700; }
+.editor-element label { display: grid; gap: 5px; color: #576171; font-size: 10px; font-weight: 600; }
+.editor-element input { width: 100%; min-width: 0; min-height: 35px; padding: 0 8px; border: 1px solid #e0e4ea; border-radius: 6px; color: var(--ink); background: white; font-size: 11px; }
+.editor-value { margin-bottom: 9px; }
+.editor-geometry { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.editor-remove { width: auto; min-height: 30px; margin-top: 9px; padding: 0 9px; }
 .panel { min-width: 0; padding: 24px; border: 1px solid #eaecf0; border-radius: 12px; background: var(--paper); box-shadow: 0 3px 14px #18243805; }
 .panel-heading { display: flex; align-items: center; gap: 12px; margin-bottom: 21px; }
 .step-number { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 9px; color: var(--blue); background: var(--blue-soft); font-size: 10px; font-weight: 700; }
@@ -120,6 +147,8 @@ button:focus-visible { outline: 3px solid #2058d555; outline-offset: 2px; }
   .intro { padding: 35px 0 24px; }
   h1 { font-size: 26px; }
   .workspace { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .editor-panel { margin-top: 14px; }
+  .editor-geometry { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .panel { padding: 19px; }
   .drop-zone { min-height: 190px; }
   .confirmation-dialog { padding: 21px; }
@@ -129,6 +158,8 @@ button:focus-visible { outline: 3px solid #2058d555; outline-offset: 2px; }
   footer span:last-child { text-align: right; }
 }
 @media (max-width: 360px) {
+  .editor-toolbar { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .editor-toolbar button { width: 100%; }
   .file-card { flex-wrap: wrap; gap: 8px; }
   .file-details { flex-basis: calc(100% - 60px); }
   .queue-row { grid-template-columns: minmax(0, 1fr); }

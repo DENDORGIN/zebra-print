@@ -15,14 +15,43 @@ from zebra_print.i18n import LocalizedValueError
 
 
 @dataclass(frozen=True)
+class MediaProfile:
+    identifier: str
+    name: str
+    width_mm: int
+    height_mm: int
+
+    @property
+    def orientation(self) -> str:
+        return "landscape" if self.width_mm > self.height_mm else "portrait"
+
+
+MEDIA_PROFILES = (
+    MediaProfile("100x150", "100 × 150 mm", 100, 150),
+    MediaProfile("40x25", "40 × 25 mm", 40, 25),
+    MediaProfile("32x25", "32 × 25 mm", 32, 25),
+    MediaProfile("57x43", "57 × 43 mm", 57, 43),
+    MediaProfile("50x30", "50 × 30 mm", 50, 30),
+)
+MEDIA_BY_ID = {media.identifier: media for media in MEDIA_PROFILES}
+
+
+@dataclass(frozen=True)
 class PrinterProfile:
     identifier: str
     name: str
     host: str
     port: int
     dpi: int
+    media_id: str
+    media_width_mm: int
+    media_height_mm: int
     width_dots: int
     height_dots: int
+
+    @property
+    def media_orientation(self) -> str:
+        return "landscape" if self.media_width_mm > self.media_height_mm else "portrait"
 
 
 def validate_host(value: str) -> str:
@@ -52,6 +81,10 @@ def profile_from_data(data: dict[str, object]) -> PrinterProfile:
     dpi = data.get("dpi")
     if dpi not in (203, 300):
         raise LocalizedValueError("error.printer_dpi_invalid")
+    media_id = data.get("media_id", "100x150")
+    if not isinstance(media_id, str) or media_id not in MEDIA_BY_ID:
+        raise LocalizedValueError("error.printer_media_invalid")
+    media = MEDIA_BY_ID[media_id]
     host = validate_host(str(data.get("host", "")))
     name = str(data.get("name", "")).strip()[:80] or "Zebra"
     port = data.get("port", 9100)
@@ -64,8 +97,11 @@ def profile_from_data(data: dict[str, object]) -> PrinterProfile:
         host=host,
         port=port,
         dpi=dpi,
-        width_dots=100 * dots_per_mm,
-        height_dots=150 * dots_per_mm,
+        media_id=media.identifier,
+        media_width_mm=media.width_mm,
+        media_height_mm=media.height_mm,
+        width_dots=media.width_mm * dots_per_mm,
+        height_dots=media.height_mm * dots_per_mm,
     )
 
 
@@ -84,6 +120,7 @@ def save_profile(path: Path, profile: PrinterProfile) -> None:
         "host": profile.host,
         "port": profile.port,
         "dpi": profile.dpi,
+        "media_id": profile.media_id,
     }
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=".printer-", suffix=".tmp", dir=path.parent, text=True

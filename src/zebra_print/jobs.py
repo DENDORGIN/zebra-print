@@ -45,6 +45,8 @@ class PrintJob:
     file_type: str
     page_count: int
     profile_revision: str = ""
+    template_id: str | None = None
+    template_revision: str = ""
     created: float = field(default_factory=time.monotonic)
     state: str = "ready"
 
@@ -58,6 +60,10 @@ class BatchItem:
     sent: int = 0
     skipped: int = 0
     unknown: bool = False
+    template_id: str | None = None
+    template_revision: str = ""
+    profile: PrinterProfile | None = None
+    profile_revision: str = ""
 
 
 @dataclass
@@ -222,12 +228,20 @@ class JobStore:
         convert,
         *,
         profile_revision: str = "",
+        preview: bytes | None = None,
+        template_id: str | None = None,
+        template_revision: str = "",
     ) -> PrintJob:
         if len(contents) > MAX_UPLOAD_BYTES:
             raise LocalizedOverflowError(
                 "error.upload_too_large", {"max": MAX_UPLOAD_BYTES // (1024 * 1024)}
             )
-        needed = len(JOB_MARKER_CONTENT) + len(contents) + (PDF_WORKSPACE_BYTES if file_type == "pdf" else 0)
+        needed = (
+            len(JOB_MARKER_CONTENT)
+            + len(contents)
+            + (PDF_WORKSPACE_BYTES if file_type == "pdf" else 0)
+            + (len(preview) if preview is not None else 0)
+        )
         with self.convert_lock:
             with self.lock:
                 self._expire_locked()
@@ -263,9 +277,20 @@ class JobStore:
                 else:
                     combined.write_bytes(contents)
                     page_count = 1
+                    if preview is not None:
+                        preview_fd = os.open(
+                            directory / "page-001.png",
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            0o600,
+                        )
+                        with os.fdopen(preview_fd, "wb") as preview_file:
+                            preview_file.write(preview)
                 if self._size(directory) > needed:
                     raise LocalizedOverflowError("error.prepared_job_too_large")
-                job = PrintJob(identifier, owner, directory, profile, filename, file_type, page_count, profile_revision)
+                job = PrintJob(
+                    identifier, owner, directory, profile, filename, file_type, page_count,
+                    profile_revision, template_id, template_revision,
+                )
                 with self.lock:
                     self.jobs[identifier] = job
                 return job
@@ -322,7 +347,14 @@ class JobStore:
             batch = PrintBatch(
                 identifier or secrets.token_urlsafe(24),
                 owner,
-                [BatchItem(job_id, copies, job.file_type, job.page_count) for (job_id, copies), job in zip(items, jobs)],
+                [
+                    BatchItem(
+                        job_id, copies, job.file_type, job.page_count,
+                        template_id=job.template_id, template_revision=job.template_revision,
+                        profile=job.profile, profile_revision=job.profile_revision,
+                    )
+                    for (job_id, copies), job in zip(items, jobs)
+                ],
                 jobs[0].profile_revision,
             )
             self.batches[batch.identifier] = batch
@@ -381,6 +413,13 @@ class JobStore:
             revisions = {job.profile_revision for job in jobs}
             if len(revisions) != 1:
                 return "profile_changed"
+            if any(
+                batch.items[index].template_id == job.template_id
+                and batch.items[index].template_revision
+                and batch.items[index].template_revision != job.template_revision
+                for (index, _), job in zip(replacements, jobs)
+            ):
+                return "template_changed"
 
             for item in batch.items:
                 self.reserved_jobs.pop(item.job_id, None)
@@ -392,6 +431,10 @@ class JobStore:
                 batch.items[index].job_id = job_id
                 batch.items[index].file_type = job.file_type
                 batch.items[index].page_count = job.page_count
+                batch.items[index].template_id = job.template_id
+                batch.items[index].template_revision = job.template_revision
+                batch.items[index].profile = job.profile
+                batch.items[index].profile_revision = job.profile_revision
                 self.reserved_jobs[job_id] = batch.identifier
             batch.profile_revision = jobs[0].profile_revision
             batch.state = "ready"
@@ -525,7 +568,7 @@ class JobStore:
 
     def read_preview(self, job: PrintJob, page_number: int) -> bytes | None:
         with self.lock:
-            if self.jobs.get(job.identifier) is not job or job.file_type != "pdf":
+            if self.jobs.get(job.identifier) is not job or job.file_type not in {"pdf", "label"}:
                 return None
             if job.state in FINAL_STATES or not 1 <= page_number <= job.page_count:
                 return None
