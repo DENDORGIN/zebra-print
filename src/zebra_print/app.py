@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlsplit
 from zebra_print.jobs import MAX_UPLOAD_BYTES, JobStore, PrintBatch, PrintJob
 from zebra_print.image_assets import MAX_IMAGE_BYTES
 from zebra_print.label_editor import preview_bytes, render_label
+from zebra_print.label_pdf import build_label_pdf
 from zebra_print.i18n import (
     SUPPORTED_LANGUAGES,
     LocalizedOverflowError,
@@ -626,6 +627,16 @@ class PrintHandler(BaseHTTPRequestHandler):
             finally:
                 self.server.upload_lock.release()
             return
+        if path == "/labels/pdf":
+            if not self.server.upload_lock.acquire(blocking=False):
+                self._error(HTTPStatus.TOO_MANY_REQUESTS, "error.concurrent_job")
+                return
+            try:
+                with self.server.media_lock:
+                    self._create_label_pdf(token)
+            finally:
+                self.server.upload_lock.release()
+            return
         if path == "/settings/language":
             data = self._json_body()
             language = data.get("language") if data is not None else object()
@@ -1036,6 +1047,49 @@ class PrintHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.BAD_REQUEST, "error.label_render_failed")
         except Exception:
             logger.exception("unexpected label preview failure")
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "error.label_render_failed")
+
+    def _create_label_pdf(self, token: str) -> None:
+        data = self._json_body(MAX_TEMPLATE_BYTES)
+        if data is None or set(data) != {"media_id", "elements"}:
+            self._error(HTTPStatus.BAD_REQUEST, "error.layout_invalid", params={"max": 20})
+            return
+        media_id = data.get("media_id")
+        media = self.server.media_catalog.resolve(media_id) if isinstance(media_id, str) else None
+        if media is None:
+            self._error(HTTPStatus.BAD_REQUEST, "error.printer_media_invalid")
+            return
+        active_profile, _ = self.server.profile_snapshot()
+        dpi = active_profile.dpi if active_profile else 203
+        dots_per_mm = 8 if dpi == 203 else 12
+        profile = PrinterProfile(
+            identifier=active_profile.identifier if active_profile else "preview",
+            name=active_profile.name if active_profile else "Preview",
+            host=active_profile.host if active_profile else "127.0.0.1",
+            port=active_profile.port if active_profile else 9100,
+            dpi=dpi,
+            media_id=media.identifier,
+            media_width_mm=media.width_mm,
+            media_height_mm=media.height_mm,
+            width_dots=media.width_mm * dots_per_mm,
+            height_dots=media.height_mm * dots_per_mm,
+        )
+        try:
+            asset_loader = None
+            if self.server.template_store is not None:
+                asset_loader = lambda asset_id, digest, image_format: self.server.template_store.get_asset(
+                    asset_id, digest, image_format, owner=token,
+                )
+            image, _ = render_label(data.get("elements"), profile, asset_loader)
+            pdf_bytes = build_label_pdf(image, media.width_mm, media.height_mm, dpi)
+            self._send(HTTPStatus.OK, pdf_bytes, "application/pdf")
+        except LocalizedValueError as exc:
+            self._error(HTTPStatus.BAD_REQUEST, exc.key, params=exc.params)
+        except (ValueError, OSError) as exc:
+            logger.warning("label pdf failed error_type=%s", type(exc).__name__)
+            self._error(HTTPStatus.BAD_REQUEST, "error.label_render_failed")
+        except Exception:
+            logger.exception("unexpected label pdf failure")
             self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "error.label_render_failed")
 
     def _prepare_job(self, token: str) -> None:

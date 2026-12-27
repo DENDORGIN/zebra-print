@@ -19,6 +19,7 @@ from zebra_print.app import LocalPrintServer
 from zebra_print.i18n import LocalizedValueError
 from zebra_print.jobs import JOB_TTL
 from zebra_print.label_editor import render_label
+from zebra_print.label_pdf import build_label_pdf
 from zebra_print.profiles import MEDIA_PROFILES, profile_from_data
 from zebra_print.transport import ConnectionFailed
 
@@ -716,6 +717,99 @@ def test_live_label_preview_is_csrf_protected_and_has_no_job_side_effects(tmp_pa
         assert status == 400
         assert json.loads(body)["error_code"] == "error.layout_bounds"
         assert server.job_store.jobs == {}
+
+
+def test_live_label_pdf_download_is_csrf_protected_and_has_no_job_side_effects(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        elements = [{
+            "type": "text", "value": "PDF-42", "x_mm": 2, "y_mm": 2,
+            "width_mm": 20, "height_mm": 8,
+        }]
+        payload = {"media_id": "40x25", "elements": elements}
+        body = json.dumps(payload).encode()
+        status, _, _ = _http_request(
+            server, "POST", "/labels/pdf", body, {"Content-Type": "application/json"},
+        )
+        assert status == 403
+
+        status, pdf_data, response_headers = _http_request(
+            server, "POST", "/labels/pdf", body,
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        assert response_headers["Content-Type"] == "application/pdf"
+        assert response_headers["Cache-Control"] == "no-store"
+        assert pdf_data.startswith(b"%PDF-")
+        assert server.profile_snapshot()[0] is None
+        assert server.job_store.jobs == {}
+        assert server.template_store.list_templates() == ([], [])
+
+        _save_printer(server, headers, "Fixture", 9100, "57x43", dpi=300)
+        profile_before, _ = server.profile_snapshot()
+        status, pdf_data, _ = _http_request(
+            server, "POST", "/labels/pdf", body,
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        assert pdf_data.startswith(b"%PDF-")
+        # Verify PDF raster matches the canvas that would be used by preview
+        expected_profile = profile_from_data({
+            "name": "Fixture", "host": "127.0.0.1", "port": 9100,
+            "dpi": 300, "media_id": "40x25",
+        })
+        canvas, _ = render_label(elements, expected_profile)
+        expected_pdf = build_label_pdf(canvas, 40, 25, 300)
+        assert pdf_data == expected_pdf
+        assert server.profile_snapshot()[0] == profile_before
+        assert server.job_store.jobs == {}
+        assert server.template_store.list_templates() == ([], [])
+
+        assert server.upload_lock.acquire(blocking=False)
+        try:
+            status, body, _ = _http_request(
+                server, "POST", "/labels/pdf", json.dumps(payload).encode(),
+                {**headers, "Content-Type": "application/json"},
+            )
+        finally:
+            server.upload_lock.release()
+        assert status == 429
+        assert json.loads(body)["error_code"] == "error.concurrent_job"
+        assert server.job_store.jobs == {}
+
+        outside = [{**elements[0], "x_mm": 25}]
+        status, body, _ = _http_request(
+            server, "POST", "/labels/pdf",
+            json.dumps({"media_id": "40x25", "elements": outside}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 400
+        assert json.loads(body)["error_code"] == "error.layout_bounds"
+        assert server.job_store.jobs == {}
+
+
+def test_live_label_pdf_returns_400_for_invalid_media(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        status, body, _ = _http_request(
+            server, "POST", "/labels/pdf",
+            json.dumps({"media_id": "nonexistent", "elements": []}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 400
+        assert json.loads(body)["error_code"] == "error.printer_media_invalid"
+
+
+def test_live_label_pdf_returns_400_for_bad_request_body(tmp_path):
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        status, body, _ = _http_request(
+            server, "POST", "/labels/pdf",
+            json.dumps({"bad_key": "value"}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 400
+        assert json.loads(body)["error_code"] == "error.layout_invalid"
 
 
 def test_saved_template_batch_transfers_generated_bytes_to_tcp_emulator(tmp_path):

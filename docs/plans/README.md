@@ -15,6 +15,7 @@
 | [Вкладки друку й бібліотека власних макетів](02-in-progress/2026-12-25-label-workflow-tabs-and-local-template-library.md) | IN_PROGRESS |
 | [Попередній перегляд редактора етикеток](03-implemented/2026-12-25-label-editor-live-preview.md) | IMPLEMENTED |
 | [PNG і SVG у макетах етикеток](03-implemented/2026-12-25-label-template-images-png-svg.md) | IMPLEMENTED |
+| [Завантаження макета етикетки у PDF](03-implemented/2026-12-27-label-editor-pdf-download.md) | IN_PROGRESS |
 
 Порядок розвитку вебінтерфейсу — модальні підтвердження, локалізація, черга. Ярлик Linux можна впроваджувати паралельно. У майбутньому профілі носія передують редактору. Залежності від стабілізації MVP вказано в кожному плані.
 

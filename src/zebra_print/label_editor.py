@@ -200,12 +200,12 @@ def _fit_image(source: Image.Image, bounds: tuple[int, int, int, int]) -> Image.
     return ImageOps.contain(fitted, (width, height), method=Image.Resampling.LANCZOS)
 
 
-def render_label(
+def build_label_raster(
     elements: object,
     profile: PrinterProfile,
     asset_loader: Callable[[str, str, str], bytes] | None = None,
-) -> tuple[Image.Image, bytes]:
-    """Render a bounded element list to the exact preview and ZPL raster."""
+) -> Image.Image:
+    """Render bounded elements to a monochrome raster canvas."""
     if not isinstance(elements, list) or not 1 <= len(elements) <= MAX_ELEMENTS:
         raise LocalizedValueError("error.layout_invalid", {"max": MAX_ELEMENTS})
     if profile.width_dots * profile.height_dots > MAX_RENDER_PIXELS:
@@ -299,7 +299,16 @@ def render_label(
                 image_source,
                 (x + (width - image_source.width) // 2, y + (height - image_source.height) // 2),
             )
+    return canvas
 
+
+def render_label(
+    elements: object,
+    profile: PrinterProfile,
+    asset_loader: Callable[[str, str, str], bytes] | None = None,
+) -> tuple[Image.Image, bytes]:
+    """Render a bounded element list to the exact preview and ZPL raster."""
+    canvas = build_label_raster(elements, profile, asset_loader)
     raster = label_bitmap(canvas)
     zpl = image_to_zpl(raster)
     if len(zpl) > MAX_LABEL_ZPL_BYTES:
