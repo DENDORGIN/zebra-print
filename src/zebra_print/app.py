@@ -13,11 +13,11 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from zebra_print.jobs import MAX_UPLOAD_BYTES, JobStore, PrintBatch, PrintJob
 from zebra_print.image_assets import MAX_IMAGE_BYTES
-from zebra_print.label_editor import preview_bytes, render_label
+from zebra_print.label_editor import build_label_raster, preview_bytes, render_label
 from zebra_print.label_pdf import build_label_pdf
 from zebra_print.i18n import (
     SUPPORTED_LANGUAGES,
@@ -28,7 +28,7 @@ from zebra_print.i18n import (
     negotiate_language,
     translate,
 )
-from zebra_print.pdf import convert_pdf
+from zebra_print.pdf import convert_pdf, label_bitmap
 from zebra_print.profiles import (
     MEDIA_BY_ID,
     MediaCatalog,
@@ -204,7 +204,7 @@ class PrintHandler(BaseHTTPRequestHandler):
     def _language(self) -> str:
         return negotiate_language(self.headers.get("Accept-Language", ""), self.headers.get("Cookie", ""))
 
-    def _error(
+    def _error_response(
         self,
         status: int,
         key: str,
@@ -212,7 +212,12 @@ class PrintHandler(BaseHTTPRequestHandler):
         params: dict[str, object] | None = None,
         state: str | None = None,
         fields: dict[str, object] | None = None,
-    ) -> None:
+    ) -> tuple[int, bytes, str, dict[str, str] | None]:
+        """Build an error response tuple without writing to the socket.
+
+        Used by handlers that must finish computing a response while a lock is
+        held and send it only after the lock is released (REV-005).
+        """
         safe_params = dict(params or {})
         payload: dict[str, object] = {
             "error": translate(self._language(), key, safe_params),
@@ -223,7 +228,18 @@ class PrintHandler(BaseHTTPRequestHandler):
             payload["state"] = state
         if fields:
             payload.update(fields)
-        self._json(status, payload)
+        return status, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8", None
+
+    def _error(
+        self,
+        status: int,
+        key: str,
+        *,
+        params: dict[str, object] | None = None,
+        state: str | None = None,
+        fields: dict[str, object] | None = None,
+    ) -> None:
+        self._send(*self._error_response(status, key, params=params, state=state, fields=fields))
 
     def _json_body(self, max_bytes: int = 16 * 1024) -> dict[str, object] | None:
         content_type = self.headers.get("Content-Type", "")
@@ -623,9 +639,10 @@ class PrintHandler(BaseHTTPRequestHandler):
                 return
             try:
                 with self.server.media_lock:
-                    self._create_label_preview(token)
+                    response = self._create_label_preview(token)
             finally:
                 self.server.upload_lock.release()
+            self._send(*response)
             return
         if path == "/labels/pdf":
             if not self.server.upload_lock.acquire(blocking=False):
@@ -633,9 +650,10 @@ class PrintHandler(BaseHTTPRequestHandler):
                 return
             try:
                 with self.server.media_lock:
-                    self._create_label_pdf(token)
+                    response = self._create_label_pdf(token)
             finally:
                 self.server.upload_lock.release()
+            self._send(*response)
             return
         if path == "/settings/language":
             data = self._json_body()
@@ -1007,16 +1025,14 @@ class PrintHandler(BaseHTTPRequestHandler):
         finally:
             self.server.upload_lock.release()
 
-    def _create_label_preview(self, token: str) -> None:
+    def _create_label_preview(self, token: str) -> tuple[int, bytes, str, dict[str, str] | None]:
         data = self._json_body(MAX_TEMPLATE_BYTES)
         if data is None or set(data) != {"media_id", "elements"}:
-            self._error(HTTPStatus.BAD_REQUEST, "error.layout_invalid", params={"max": 20})
-            return
+            return self._error_response(HTTPStatus.BAD_REQUEST, "error.layout_invalid", params={"max": 20})
         media_id = data.get("media_id")
         media = self.server.media_catalog.resolve(media_id) if isinstance(media_id, str) else None
         if media is None:
-            self._error(HTTPStatus.BAD_REQUEST, "error.printer_media_invalid")
-            return
+            return self._error_response(HTTPStatus.BAD_REQUEST, "error.printer_media_invalid")
         active_profile, _ = self.server.profile_snapshot()
         dpi = active_profile.dpi if active_profile else 203
         dots_per_mm = 8 if dpi == 203 else 12
@@ -1039,26 +1055,24 @@ class PrintHandler(BaseHTTPRequestHandler):
                     asset_id, digest, image_format, owner=token,
                 )
             image, _ = render_label(data.get("elements"), profile, asset_loader)
-            self._send(HTTPStatus.OK, preview_bytes(image), "image/png")
+            return HTTPStatus.OK, preview_bytes(image), "image/png", None
         except LocalizedValueError as exc:
-            self._error(HTTPStatus.BAD_REQUEST, exc.key, params=exc.params)
+            return self._error_response(HTTPStatus.BAD_REQUEST, exc.key, params=exc.params)
         except (ValueError, OSError) as exc:
             logger.warning("label preview failed error_type=%s", type(exc).__name__)
-            self._error(HTTPStatus.BAD_REQUEST, "error.label_render_failed")
+            return self._error_response(HTTPStatus.BAD_REQUEST, "error.label_render_failed")
         except Exception:
             logger.exception("unexpected label preview failure")
-            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "error.label_render_failed")
+            return self._error_response(HTTPStatus.INTERNAL_SERVER_ERROR, "error.label_render_failed")
 
-    def _create_label_pdf(self, token: str) -> None:
+    def _create_label_pdf(self, token: str) -> tuple[int, bytes, str, dict[str, str] | None]:
         data = self._json_body(MAX_TEMPLATE_BYTES)
-        if data is None or set(data) != {"media_id", "elements"}:
-            self._error(HTTPStatus.BAD_REQUEST, "error.layout_invalid", params={"max": 20})
-            return
+        if data is None or not {"media_id", "elements"} <= set(data) or not set(data) <= {"media_id", "elements", "name"}:
+            return self._error_response(HTTPStatus.BAD_REQUEST, "error.layout_invalid", params={"max": 20})
         media_id = data.get("media_id")
         media = self.server.media_catalog.resolve(media_id) if isinstance(media_id, str) else None
         if media is None:
-            self._error(HTTPStatus.BAD_REQUEST, "error.printer_media_invalid")
-            return
+            return self._error_response(HTTPStatus.BAD_REQUEST, "error.printer_media_invalid")
         active_profile, _ = self.server.profile_snapshot()
         dpi = active_profile.dpi if active_profile else 203
         dots_per_mm = 8 if dpi == 203 else 12
@@ -1075,22 +1089,46 @@ class PrintHandler(BaseHTTPRequestHandler):
             height_dots=media.height_mm * dots_per_mm,
         )
         try:
+            elements = data.get("elements")
+            if not isinstance(elements, list):
+                raise LocalizedValueError("error.layout_invalid", {"max": 20})
+            geometry_keys = ("x_mm", "y_mm", "width_mm", "height_mm")
+            if all(
+                isinstance(element, dict)
+                and all(
+                    isinstance(element.get(key), (int, float)) and not isinstance(element.get(key), bool)
+                    for key in geometry_keys
+                )
+                for element in elements
+            ):
+                TemplateStore._reject_overlaps(elements)
             asset_loader = None
             if self.server.template_store is not None:
                 asset_loader = lambda asset_id, digest, image_format: self.server.template_store.get_asset(
                     asset_id, digest, image_format, owner=token,
                 )
-            image, _ = render_label(data.get("elements"), profile, asset_loader)
-            pdf_bytes = build_label_pdf(image, media.width_mm, media.height_mm, dpi)
-            self._send(HTTPStatus.OK, pdf_bytes, "application/pdf")
+            raster = label_bitmap(build_label_raster(elements, profile, asset_loader))
+            pdf_bytes = build_label_pdf(raster, media.width_mm, media.height_mm, dpi)
+            name = data.get("name")
+            if isinstance(name, str):
+                cleaned = re.sub(r"[\x00-\x1f\x7f/\\]", "", name).strip()
+                cleaned = re.sub(r"^[.\s]+|[.\s]+$", "", cleaned)[:120]
+            else:
+                cleaned = ""
+            filename = (cleaned or "label") + ".pdf"
+            disposition = (
+                "attachment; filename=\"label.pdf\"; filename*=UTF-8''"
+                + quote(filename)
+            )
+            return HTTPStatus.OK, pdf_bytes, "application/pdf", {"Content-Disposition": disposition}
         except LocalizedValueError as exc:
-            self._error(HTTPStatus.BAD_REQUEST, exc.key, params=exc.params)
+            return self._error_response(HTTPStatus.BAD_REQUEST, exc.key, params=exc.params)
         except (ValueError, OSError) as exc:
             logger.warning("label pdf failed error_type=%s", type(exc).__name__)
-            self._error(HTTPStatus.BAD_REQUEST, "error.label_render_failed")
+            return self._error_response(HTTPStatus.BAD_REQUEST, "error.label_render_failed")
         except Exception:
             logger.exception("unexpected label pdf failure")
-            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "error.label_render_failed")
+            return self._error_response(HTTPStatus.INTERNAL_SERVER_ERROR, "error.label_render_failed")
 
     def _prepare_job(self, token: str) -> None:
         length = self._content_length()

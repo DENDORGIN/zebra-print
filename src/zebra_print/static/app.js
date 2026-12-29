@@ -58,11 +58,14 @@
   const mediaManagerStatus = document.querySelector("#media-manager-status");
   const editorCenterButton = document.querySelector("#editor-center");
   const templateStatus = document.querySelector("#template-status");
+  const editorSaveHint = document.querySelector("#editor-save-hint");
   const templateNewButton = document.querySelector("#template-new");
   const templateOpenButton = document.querySelector("#template-open");
   const templateSaveButton = document.querySelector("#template-save");
   const templateSaveAsButton = document.querySelector("#template-save-as");
   const templateDeleteButton = document.querySelector("#template-delete");
+  const editorPdfButton = document.querySelector("#editor-pdf-download");
+  const editorPdfStatus = document.querySelector("#editor-pdf-status");
   const editorAddImageButton = document.querySelector("#editor-add-image");
   const settings = document.querySelector("#printer-settings");
   const settingsToggle = document.querySelector("#settings-toggle");
@@ -100,6 +103,9 @@
   let editorPreviewTimer = null;
   let editorPreviewRevision = 0;
   let editorPreviewObjectUrl = null;
+  let pdfDownloading = false;
+  let editorFetchGate = Promise.resolve();
+  let editorFetchIdle = true;
   let openTemplateId = null;
   let libraryTemplates = [];
   let mediaProfiles = [];
@@ -420,9 +426,15 @@
     const layoutState = editorLayoutState();
     const overlaps = layoutState.overlaps.size > 0;
     const incompleteImage = layoutState.elements.some((entry) => entry.item.type === "image" && entry.invalid);
+    const saveHints = [];
+    if (!templateNameInput.value.trim()) saveHints.push(t("templates.save_hint_name"));
+    if (overlaps) saveHints.push(t("editor.save_hint_overlap"));
+    if (incompleteImage) saveHints.push(t("editor.save_hint_image"));
+    editorSaveHint.textContent = saveHints.join(" ");
     templateSaveButton.disabled = saving || preparing || sending || confirming || overlaps || incompleteImage || !templateNameInput.value.trim();
     templateSaveAsButton.disabled = saving || preparing || sending || confirming || overlaps || incompleteImage || !templateNameInput.value.trim();
     templateDeleteButton.disabled = saving || preparing || sending || confirming || !librarySelect.value;
+    editorPdfButton.disabled = saving || preparing || sending || confirming || pdfDownloading;
     mediaManagerSelect.disabled = mediaSaving;
     mediaNameInput.disabled = mediaSaving;
     mediaWidthInput.disabled = mediaSaving || Boolean(mediaProfiles.find((media) => media.id === editingMediaId)?.in_use);
@@ -703,6 +715,17 @@
       editorPreviewObjectUrl = null;
     }
   };
+  const queuedEditorFetch = (url, init) => {
+    let task;
+    if (editorFetchIdle) {
+      task = fetch(url, init);
+    } else {
+      task = editorFetchGate.then(() => fetch(url, init));
+    }
+    editorFetchIdle = false;
+    editorFetchGate = task.finally(() => { editorFetchIdle = true; }).catch(() => undefined);
+    return task;
+  };
   const updateEditorPreview = () => {
     const revision = ++editorPreviewRevision;
     if (editorPreviewTimer !== null) clearTimeout(editorPreviewTimer);
@@ -787,7 +810,7 @@
     const mediaId = editorMediaSelect.value;
     editorPreviewTimer = setTimeout(async () => {
       try {
-        const response = await fetch("/labels/preview", {
+        const response = await queuedEditorFetch("/labels/preview", {
           method: "POST",
           headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
           body: JSON.stringify({media_id: mediaId, elements}),
@@ -1121,6 +1144,73 @@
     } finally {
       saving = false;
       refreshControls();
+    }
+  };
+  const pdfFileName = (name) => {
+    const cleaned = String(name).replace(/[\u0000-\u001f\u007f/\\]/g, "").replace(/^[.\s]+|[.\s]+$/g, "").slice(0, 120);
+    return (cleaned || "label") + ".pdf";
+  };
+  const responseFileName = (headers, fallback) => {
+    const disposition = headers?.get?.("Content-Disposition") || "";
+    const extended = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    if (extended) {
+      try { return decodeURIComponent(extended[1]); } catch (_) { /* fall through to plain filename */ }
+    }
+    const plain = disposition.match(/filename="([^"]+)"/i);
+    if (plain) return plain[1];
+    return fallback;
+  };
+  const downloadPdf = async () => {
+    if (pdfDownloading || saving || preparing || sending || confirming) return;
+    const model = editorModel();
+    if (editorPreviewTimer !== null) {
+      clearTimeout(editorPreviewTimer);
+      editorPreviewTimer = null;
+    }
+    editorPreviewRevision += 1;
+    pdfDownloading = true;
+    refreshControls();
+    setTemplateStatus(editorPdfStatus, "editor.pdf_preparing");
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 15000);
+    try {
+      const response = await queuedEditorFetch("/labels/pdf", {
+        method: "POST",
+        headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+        body: JSON.stringify({media_id: model.media_id, elements: model.elements, name: model.name}),
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        let payload = {};
+        try { payload = await response.json(); } catch (_) {}
+        const error = new Error(payload.error || t("error.request_not_completed"));
+        error.errorCode = payload.error_code;
+        error.errorParams = payload.error_params || {};
+        throw error;
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = responseFileName(response.headers, pdfFileName(model.name));
+      anchor.style.display = "none";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      setTemplateStatus(editorPdfStatus, "editor.pdf_started", "success");
+    } catch (error) {
+      if (error.name === "AbortError") {
+        setTemplateStatus(editorPdfStatus, "editor.pdf_timeout", "error");
+      } else {
+        setTemplateStatus(editorPdfStatus, error.errorCode || "error.request_not_completed", "error", error.errorParams || {});
+      }
+    } finally {
+      clearTimeout(deadline);
+      pdfDownloading = false;
+      refreshControls();
+      updateEditorPreview();
     }
   };
   const deleteSelectedTemplate = async () => {
@@ -1465,6 +1555,7 @@
   templateSaveButton.addEventListener("click", () => saveTemplate(false));
   templateSaveAsButton.addEventListener("click", () => saveTemplate(true));
   templateDeleteButton.addEventListener("click", deleteSelectedTemplate);
+  editorPdfButton.addEventListener("click", downloadPdf);
   mediaManagerSelect.addEventListener("change", chooseManagedMedia);
   mediaNewButton.addEventListener("click", startNewMedia);
   mediaSaveButton.addEventListener("click", saveManagedMedia);

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import math
 
 import cairocffi
 from PIL import Image
@@ -22,11 +21,6 @@ def _dots_to_mm(dots: int, dpi: int) -> float:
     return dots * 25.4 / dpi
 
 
-def _mm_to_points(mm: float) -> int:
-    """Convert millimetres to PDF points, rounded to nearest integer."""
-    return round(mm * _POINTS_PER_MM)
-
-
 def build_label_pdf(
     canvas: Image.Image,
     media_width_mm: int,
@@ -35,9 +29,10 @@ def build_label_pdf(
 ) -> bytes:
     """Render a monochrome raster canvas to an in-memory PDF.
 
-    The canvas pixels map 1:1 to PDF points. When the canvas
-    exceeds the media size it is down-scaled; otherwise the
-    page matches the canvas exactly so raster fills the page.
+    The page matches the media's physical size in points
+    (millimetres × 72 / 25.4) and the full-resolution raster is
+    scaled to fill the page exactly, so the label is never
+    decimated and monochrome edges stay crisp.
 
     Parameters
     ----------
@@ -49,9 +44,8 @@ def build_label_pdf(
     media_height_mm : int
         Label media height in millimetres.
     dpi : int
-        Printer DPI (203 or 300). Used only for the media-size
-        upper-bound so the PDF raster matches the label's
-        physical dimensions.
+        Printer DPI (203 or 300) the raster was built at. The
+        page size is media millimetres regardless of DPI.
 
     Returns
     -------
@@ -69,23 +63,11 @@ def build_label_pdf(
     if width_dots > media_width_mm * 12 or height_dots > media_height_mm * 12:
         raise LocalizedValueError("error.raster_too_large")
 
-    # Decide page dimensions: canvas pixels = PDF points (1:1).
-    # If canvas is smaller than the expected media size, keep
-    # canvas size as page (no upscaling).
-    page_width_pts = width_dots
-    page_height_pts = height_dots
-
-    # Down-scale canvas if it exceeds media dimensions.
-    max_w_pts = _mm_to_points(media_width_mm)
-    max_h_pts = _mm_to_points(media_height_mm)
-    if width_dots > max_w_pts or height_dots > max_h_pts:
-        scale = min(max_w_pts / width_dots, max_h_pts / height_dots)
-        new_w = max(1, round(width_dots * scale))
-        new_h = max(1, round(height_dots * scale))
-        canvas = canvas.resize((new_w, new_h), Image.Resampling.NEAREST)
-        width_dots, height_dots = canvas.size
-        page_width_pts = width_dots
-        page_height_pts = height_dots
+    # Page dimensions in points: media millimetres × 72 / 25.4.
+    # Floats keep the physical page size within a fraction of a
+    # millimetre of the media.
+    page_width_pts = media_width_mm * _POINTS_PER_MM
+    page_height_pts = media_height_mm * _POINTS_PER_MM
 
     # Convert to RGBA so bytes per pixel match cairocffi's 32-bit format.
     # "L" uses 1 byte/pixel, but cairocffi.FORMAT_ARGB32 needs 4.
@@ -112,8 +94,15 @@ def build_label_pdf(
     )
 
     pattern = cairocffi.SurfacePattern(image_surface)
+    # Nearest-neighbour keeps monochrome edges crisp; cairo then
+    # embeds the image without interpolation in the PDF.
+    pattern.set_filter(cairocffi.FILTER_NEAREST)
+    # Scale the full-resolution raster to fill the page exactly.
+    ctx.save()
+    ctx.scale(page_width_pts / width_dots, page_height_pts / height_dots)
     ctx.set_source(pattern)
     ctx.paint()
+    ctx.restore()
 
     surface.finish()
 

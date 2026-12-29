@@ -38,6 +38,9 @@ test("home page separates accessible print and layout tabs", () => {
   assert.match(template, /id="editor-preview-board"[^>]*role="img"/);
   assert.match(template, /<img id="editor-preview-image" class="editor-preview-image" alt="" hidden>/);
   assert.match(template, /id="editor-preview-status"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(template, /id="editor-pdf-download"[^>]*class="secondary-button"[^>]*type="button"[^>]*data-i18n="editor\.pdf_download"/);
+  assert.match(template, /id="editor-pdf-status"[^>]*class="status editor-pdf-status"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(stylesheet, /\.template-actions \{ display: flex; flex-wrap: wrap;/);
   assert.match(template, /id="media-manager-heading"[^>]*data-i18n="media\.manage_heading"/);
   assert.match(template, /id="media-manager-status"[^>]*role="status"[^>]*aria-live="polite"/);
   assert.match(stylesheet, /\.media-manager \{ display: grid;[^}]*border-top:/);
@@ -62,6 +65,9 @@ async function fixture(existingSessionStorage = null, savedTemplates = [], {
   const elements = new Map();
   const requests = [];
   const previewRequests = [];
+  const pdfRequests = [];
+  const downloads = [];
+  const revokedObjectUrls = [];
   const templates = savedTemplates;
   const mediaProfiles = Object.entries(MEDIA_DIMENSIONS).filter(([id]) => id !== "custom-size").map(([id, [width_mm, height_mm]]) => ({
     id, name: `${width_mm} × ${height_mm} mm`, width_mm, height_mm, builtin: true, in_use: false,
@@ -109,6 +115,12 @@ async function fixture(existingSessionStorage = null, savedTemplates = [], {
       removeAttribute(name) { delete this.attributes[name]; if (name === "src") this.src = ""; },
       getAttribute(name) { return this.attributes[name] ?? (name === "aria-expanded" ? "false" : null); },
       focus() { activeElement = this; },
+      click() {
+        if (this.disabled) return;
+        if (this.download) downloads.push({href: this.href, download: this.download});
+        this.events.click?.();
+      },
+      remove() { this.isConnected = false; },
       showModal() { this.open = true; this.showCount = (this.showCount || 0) + 1; },
       close(value = "") {
         this.open = false;
@@ -144,16 +156,19 @@ async function fixture(existingSessionStorage = null, savedTemplates = [], {
     querySelectorAll: () => [],
     createElement: (tag) => makeElement(tag),
     documentElement: {lang: "uk"},
+    body: makeElement("body"),
   };
   Object.defineProperty(document, "activeElement", {get: () => activeElement});
   vm.runInNewContext(app, {
     document,
     queueMicrotask,
-    setTimeout,
+    // The 15 s PDF export deadline is shortened so tests can observe aborts quickly.
+    setTimeout: (callback, delay, ...args) => globalThis.setTimeout(callback, delay === 15000 ? 5 : delay, ...args),
     clearTimeout,
+    AbortController: globalThis.AbortController,
     URL: {
       createObjectURL: () => "blob:editor-preview-" + (previewRequests.length),
-      revokeObjectURL() {},
+      revokeObjectURL(url) { revokedObjectUrls.push(url); },
     },
     crypto: webcrypto,
     FormData: function() {
@@ -175,6 +190,25 @@ async function fixture(existingSessionStorage = null, savedTemplates = [], {
           });
         }
         return Promise.resolve({ok: true, blob: async () => ({})});
+      }
+      if (url === "/labels/pdf") {
+        const request = {url, method: options.method, body: options.body, headers: options.headers || {}, signal: options.signal};
+        pdfRequests.push(request);
+        return new Promise((resolve, reject) => {
+          request.respond = (blob = {}, status = 200, payload = blob, headers = {}) => resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            blob: async () => blob,
+            json: async () => payload,
+            headers: {get: (name) => headers[String(name).toLowerCase()] || null},
+          });
+          request.fail = (error) => reject(error);
+          if (options.signal) {
+            options.signal.addEventListener("abort", () => {
+              reject(Object.assign(new Error("The operation was aborted."), {name: "AbortError"}));
+            });
+          }
+        });
       }
       if (url.startsWith("/i18n/")) {
         const language = path.basename(url, ".json");
@@ -243,7 +277,8 @@ async function fixture(existingSessionStorage = null, savedTemplates = [], {
   const remove = () => element("#remove-file").events.click();
   const prepared = (id, type = "zpl", pages = 1) => ({id, pages, type, printer, width_dots: 800, height_dots: 1200, dpi: 203});
   return {
-    element, button, input, choose, chooseFiles, remove, prepared, requests, previewRequests, document, sessionStorage, mediaProfiles,
+    element, button, input, choose, chooseFiles, remove, prepared, requests, previewRequests, pdfRequests,
+    downloads, revokedObjectUrls, document, sessionStorage, mediaProfiles,
     printer,
     dialog: element("#confirmation-dialog"),
     cancelConfirmation: element("#confirmation-cancel"),
@@ -1025,11 +1060,13 @@ test("editor preview debounces, ignores stale responses, marks invalid geometry,
   value.value = "newest-state";
   value.events.input();
   await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.equal(ui.previewRequests.length, 1);
+  firstRequest.respond({stale: true});
+  await nextTurn();
   assert.equal(ui.previewRequests.length, 2);
+  assert.equal(ui.element("#editor-preview-image").hidden, true);
   const newestRequest = ui.previewRequests[1];
   newestRequest.respond({newest: true});
-  await nextTurn();
-  firstRequest.respond({stale: true});
   await nextTurn();
   assert.equal(ui.element("#editor-preview-image").hidden, false);
   assert.equal(ui.element("#editor-preview-image").src, "blob:editor-preview-2");
@@ -1660,6 +1697,211 @@ test("template library opens and renames a saved layout, duplicates it, and conf
   deletion.respond({deleted: true});
   await removing;
   assert.equal(ui.element("#template-name").value, "Renamed");
+});
+
+test("editor exports the current draft to PDF with sanitized filenames and live status", async () => {
+  const ui = await fixture();
+  ui.element("#templates-tab").events.click();
+  ui.element("#editor-add-text").events.click();
+  const fieldset = ui.element("#editor-elements").children[0];
+  fieldset.children[1].children[1].value = "synthetic value";
+
+  const first = ui.element("#editor-pdf-download").events.click();
+  assert.equal(ui.pdfRequests.length, 1);
+  const request = ui.pdfRequests[0];
+  assert.equal(request.method, "POST");
+  assert.equal(request.headers["X-CSRF-Token"], "test-csrf");
+  assert.deepEqual(JSON.parse(request.body), {
+    media_id: "40x25",
+    elements: [{type: "text", value: "synthetic value", x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 8}],
+    name: "",
+  });
+  assert.equal(ui.element("#editor-pdf-download").disabled, true);
+  assert.equal(ui.element("#editor-pdf-status").textContent, "Підготовка PDF…");
+  request.respond({});
+  await first;
+  assert.equal(ui.downloads.length, 1);
+  assert.match(ui.downloads[0].href, /^blob:/);
+  assert.equal(ui.downloads[0].download, "label.pdf");
+  assert.equal(ui.element("#editor-pdf-status").textContent, "Завантаження розпочато…");
+  assert.equal(ui.element("#editor-pdf-status").className, "status success");
+  assert.deepEqual(ui.revokedObjectUrls, [ui.downloads[0].href]);
+  assert.equal(ui.element("#editor-pdf-download").disabled, false);
+
+  ui.element("#template-name").value = "evil/../my\u0000label";
+  const second = ui.element("#editor-pdf-download").events.click();
+  assert.equal(ui.pdfRequests.length, 2);
+  ui.pdfRequests[1].respond({});
+  await second;
+  assert.equal(ui.downloads[1].download, "evil..mylabel.pdf");
+
+  ui.element("#template-name").value = "Моє тестування";
+  const third = ui.element("#editor-pdf-download").events.click();
+  ui.pdfRequests[2].respond({});
+  await third;
+  assert.equal(ui.downloads[2].download, "Моє тестування.pdf");
+  assert.equal(ui.downloads.length, 3);
+});
+
+test("editor PDF export errors keep the draft editable and allow retry and library save", async () => {
+  const saved = {
+    schema_version: 1, id: "template-saved", name: "Saved layout", media_id: "40x25",
+    elements: [{type: "text", value: "saved value", x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 8}],
+    created_at: "2026-12-25T12:00:00Z", updated_at: "2026-12-25T12:00:00Z",
+  };
+  const ui = await fixture(null, [saved], {deferPreview: true});
+  ui.element("#templates-tab").events.click();
+  ui.element("#library-select").value = saved.id;
+  const opening = ui.element("#template-open").events.click();
+  await opening;
+  assert.equal(ui.element("#template-name").value, "Saved layout");
+
+  const fieldset = ui.element("#editor-elements").children[0];
+  fieldset.children[1].children[1].value = "edited value";
+
+  const failing = ui.element("#editor-pdf-download").events.click();
+  ui.pdfRequests[0].respond({}, 429, {error_code: "error.concurrent_job"});
+  await failing;
+  assert.equal(ui.downloads.length, 0);
+  assert.equal(ui.element("#editor-pdf-status").textContent, "Зараз готується інше завдання. Спробуйте пізніше.");
+  assert.equal(ui.element("#editor-pdf-status").className, "status error");
+  assert.equal(ui.element("#editor-pdf-download").disabled, false);
+
+  const retry = ui.element("#editor-pdf-download").events.click();
+  assert.deepEqual(JSON.parse(ui.pdfRequests[1].body), {
+    media_id: "40x25",
+    elements: [{type: "text", value: "edited value", x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 8}],
+    name: "Saved layout",
+  });
+  ui.pdfRequests[1].respond({});
+  await retry;
+  assert.equal(ui.downloads[0].download, "Saved layout.pdf");
+  assert.equal(ui.element("#editor-pdf-status").className, "status success");
+
+  const saving = ui.element("#template-save").events.click();
+  assert.equal(ui.requests[0].url, "/templates/template-saved");
+  assert.equal(ui.requests[0].method, "PUT");
+  ui.requests[0].respond({...saved, elements: [{type: "text", value: "edited value", x_mm: 2, y_mm: 2, width_mm: 20, height_mm: 8}], updated_at: "2026-12-25T12:01:00Z"});
+  await saving;
+  assert.equal(ui.element("#template-status").textContent, "Макет «Saved layout» оновлено в локальній бібліотеці.");
+
+  const reopening = ui.element("#template-open").events.click();
+  await reopening;
+  const reopened = ui.element("#editor-elements").children[0];
+  assert.equal(reopened.children[1].children[1].value, "edited value");
+});
+
+test("PDF export cancels the pending preview debounce and ignores an in-flight preview response", async () => {
+  const first = await fixture(null, [], {deferPreview: true});
+  first.element("#templates-tab").events.click();
+  first.element("#editor-add-text").events.click();
+  const firstValue = first.element("#editor-elements").children[0].children[1].children[1];
+  firstValue.value = "synthetic value";
+  firstValue.events.input();
+  const downloading = first.element("#editor-pdf-download").events.click();
+  assert.equal(first.previewRequests.length, 0);
+  assert.equal(first.pdfRequests.length, 1);
+  first.pdfRequests[0].respond({});
+  await downloading;
+  assert.equal(first.downloads.length, 1);
+  assert.equal(first.element("#editor-pdf-status").textContent, "Завантаження розпочато…");
+
+  const second = await fixture(null, [], {deferPreview: true});
+  second.element("#templates-tab").events.click();
+  second.element("#editor-add-text").events.click();
+  const secondValue = second.element("#editor-elements").children[0].children[1].children[1];
+  secondValue.value = "synthetic value";
+  secondValue.events.input();
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.equal(second.previewRequests.length, 1);
+  const exporting = second.element("#editor-pdf-download").events.click();
+  assert.equal(second.pdfRequests.length, 0);
+  assert.equal(second.element("#editor-pdf-download").disabled, true);
+  second.previewRequests[0].respond({});
+  await nextTurn();
+  assert.equal(second.pdfRequests.length, 1);
+  second.pdfRequests[0].respond({});
+  await exporting;
+  assert.equal(second.element("#editor-preview-image").hidden, true);
+  assert.equal(second.downloads.length, 1);
+  assert.equal(second.element("#editor-pdf-status").textContent, "Завантаження розпочато…");
+  assert.equal(second.element("#editor-pdf-status").className, "status success");
+});
+
+test("editor PDF export prefers the server-provided filename and falls back to the local name", async () => {
+  const ui = await fixture();
+  ui.element("#templates-tab").events.click();
+  ui.element("#editor-add-text").events.click();
+  ui.element("#template-name").value = "Local draft";
+  ui.element("#template-name").events.input();
+
+  const first = ui.element("#editor-pdf-download").events.click();
+  assert.equal(JSON.parse(ui.pdfRequests[0].body).name, "Local draft");
+  ui.pdfRequests[0].respond({}, 200, {}, {
+    "content-disposition": "attachment; filename=\"label.pdf\"; filename*=UTF-8''%D0%9C%D0%BE%D1%94%20%D1%82%D0%B5%D1%81%D1%82%D1%83%D0%B2%D0%B0%D0%BD%D0%BD%D1%8F.pdf",
+  });
+  await first;
+  assert.equal(ui.downloads[0].download, "Моє тестування.pdf");
+
+  const second = ui.element("#editor-pdf-download").events.click();
+  ui.pdfRequests[1].respond({}, 200, {}, {"content-disposition": "attachment; filename=\"server-name.pdf\""});
+  await second;
+  assert.equal(ui.downloads[1].download, "server-name.pdf");
+
+  const third = ui.element("#editor-pdf-download").events.click();
+  ui.pdfRequests[2].respond({}, 200, {});
+  await third;
+  assert.equal(ui.downloads[2].download, "Local draft.pdf");
+  assert.equal(ui.downloads.length, 3);
+});
+
+test("editor PDF export aborts at the deadline and reports a localized timeout", async () => {
+  const ui = await fixture();
+  ui.element("#templates-tab").events.click();
+  ui.element("#editor-add-text").events.click();
+  const fieldset = ui.element("#editor-elements").children[0];
+  fieldset.children[1].children[1].value = "synthetic value";
+
+  const downloading = ui.element("#editor-pdf-download").events.click();
+  assert.equal(ui.pdfRequests.length, 1);
+  assert.equal(ui.element("#editor-pdf-download").disabled, true);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(ui.element("#editor-pdf-status").textContent, "Час виконання запиту вичерпано. Спробуйте ще раз або спростіть макет.");
+  assert.equal(ui.element("#editor-pdf-status").className, "status error");
+  assert.equal(ui.element("#editor-pdf-download").disabled, false);
+  assert.equal(ui.downloads.length, 0);
+  assert.equal(ui.element("#editor-elements").children[0].children[1].children[1].value, "synthetic value");
+
+  const retry = ui.element("#editor-pdf-download").events.click();
+  ui.pdfRequests[1].respond({});
+  await retry;
+  assert.equal(ui.downloads.length, 1);
+  assert.equal(ui.element("#editor-pdf-status").className, "status success");
+});
+
+test("editor save hints describe missing name, overlaps, and incomplete images", async () => {
+  const ui = await fixture();
+  ui.element("#templates-tab").events.click();
+  assert.equal(ui.element("#editor-save-hint").textContent, "Укажіть назву шаблону перед збереженням.");
+  assert.equal(ui.element("#template-save").disabled, true);
+
+  ui.element("#editor-add-text").events.click();
+  assert.equal(ui.element("#editor-save-hint").textContent, "Укажіть назву шаблону перед збереженням.");
+
+  ui.element("#editor-add-qr").events.click();
+  assert.equal(ui.element("#editor-save-hint").textContent,
+    "Укажіть назву шаблону перед збереженням. Перемістіть елементи, що перекриваються, перед збереженням.");
+  assert.equal(ui.element("#template-save").disabled, true);
+
+  ui.element("#editor-add-image").events.click();
+  assert.equal(ui.element("#editor-save-hint").textContent,
+    "Укажіть назву шаблону перед збереженням. Перемістіть елементи, що перекриваються, перед збереженням. Завантажте відсутнє зображення перед збереженням.");
+
+  ui.element("#template-name").value = "Hint fixture";
+  ui.element("#template-name").events.input();
+  assert.equal(ui.element("#editor-save-hint").textContent,
+    "Перемістіть елементи, що перекриваються, перед збереженням. Завантажте відсутнє зображення перед збереженням.");
+  assert.equal(ui.element("#template-save").disabled, true);
 });
 
 test("printer settings submit the selected media id", async () => {

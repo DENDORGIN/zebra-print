@@ -62,6 +62,7 @@ h1 { margin-bottom: 9px; font: 800 32px "Segoe UI", sans-serif; letter-spacing: 
 .editor-preview-element.is-outside { border-color: #b96a00; background: #e8a22522; }
 .editor-preview-element.is-invalid { border-style: dotted; border-color: #8c4aa8; }
 .editor-preview-status { line-height: 1.5; }
+.editor-save-hint { line-height: 1.5; }
 .editor-empty { margin: 14px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
 .editor-elements { display: grid; gap: 10px; margin-top: 12px; }
 .editor-element { min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }

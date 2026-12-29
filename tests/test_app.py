@@ -8,14 +8,16 @@ import re
 import socket
 import threading
 import time
+import urllib.parse
 import uuid
+import zlib
 from contextlib import contextmanager
 
 from PIL import Image
 
 from zebra_print import app as app_module
 from zebra_print import jobs as jobs_module
-from zebra_print.app import LocalPrintServer
+from zebra_print.app import LocalPrintServer, PrintHandler
 from zebra_print.i18n import LocalizedValueError
 from zebra_print.jobs import JOB_TTL
 from zebra_print.label_editor import render_label
@@ -64,6 +66,36 @@ def _save_printer(server, headers, name, port, media_id="100x150", dpi=203):
     )
     assert status == 200
     return json.loads(body)["printer"]
+
+
+def _pdf_page_and_raster(pdf: bytes) -> tuple[tuple[float, ...], bytes]:
+    """Return the page MediaBox (points) and decoded embedded raster.
+
+    cairo embeds a ``CreationDate`` inside the compressed object stream,
+    so two PDFs built from the same raster differ in raw bytes even though
+    the encoded page geometry and image are identical.  Comparing the stable
+    parts — the MediaBox and the Flate-compressed image stream (decoded) —
+    makes the determinism check reliable instead of comparing full bytes.
+    """
+    media_box = None
+    for match in re.finditer(rb"stream\r?\n(.*?)endstream", pdf, re.S):
+        try:
+            text = zlib.decompress(match.group(1))
+        except zlib.error:
+            continue
+        box = re.search(rb"MediaBox \[ ([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) \]", text)
+        if box:
+            media_box = tuple(round(float(value), 6) for value in box.groups())
+            break
+    assert media_box is not None, "MediaBox not found in PDF"
+
+    image_start = pdf.find(b"/Subtype /Image")
+    assert image_start >= 0, "embedded image not found in PDF"
+    stream_start = pdf.find(b"stream", image_start) + len(b"stream")
+    stream_end = pdf.find(b"endstream", stream_start)
+    assert stream_end > stream_start, "image stream not found in PDF"
+    raster = zlib.decompress(pdf[stream_start:stream_end].strip(b"\r\n"))
+    return media_box, raster
 
 
 def _upload(server, headers, revision, payload=b"^XA^XZ"):
@@ -760,7 +792,11 @@ def test_live_label_pdf_download_is_csrf_protected_and_has_no_job_side_effects(t
         })
         canvas, _ = render_label(elements, expected_profile)
         expected_pdf = build_label_pdf(canvas, 40, 25, 300)
-        assert pdf_data == expected_pdf
+        # Compare the stable PDF structure (page size + embedded raster)
+        # rather than full bytes: cairo embeds a CreationDate timestamp in
+        # the compressed object stream, so raw bytes differ between builds
+        # even when the encoded label is identical.
+        assert _pdf_page_and_raster(pdf_data) == _pdf_page_and_raster(expected_pdf)
         assert server.profile_snapshot()[0] == profile_before
         assert server.job_store.jobs == {}
         assert server.template_store.list_templates() == ([], [])
@@ -810,6 +846,177 @@ def test_live_label_pdf_returns_400_for_bad_request_body(tmp_path):
         )
         assert status == 400
         assert json.loads(body)["error_code"] == "error.layout_invalid"
+
+
+def test_live_label_pdf_exports_beyond_zpl_limit_without_job_side_effects(tmp_path):
+    # REV-002: /labels/pdf builds the PDF directly from the raster and must
+    # not go through render_label()'s 2 MiB ZPL limit, while the job-preparation
+    # path keeps enforcing it.
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        status, body, _ = _http_request(
+            server, "POST", "/media",
+            json.dumps({"name": "Large export", "width_mm": 400, "height_mm": 350}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 201
+        media_id = json.loads(body)["id"]
+
+        elements = [{
+            "type": "text", "value": "BIG-42", "x_mm": 2, "y_mm": 2,
+            "width_mm": 30, "height_mm": 10,
+        }]
+        payload = json.dumps({"media_id": media_id, "elements": elements}).encode()
+
+        printer = _save_printer(server, headers, "Large exporter", 9100, media_id, dpi=300)
+        status, error = _prepare_label(server, headers, printer["revision"], elements)
+        assert status == 400
+        assert error["error_code"] == "error.prepared_job_too_large"
+
+        status, pdf_data, response_headers = _http_request(
+            server, "POST", "/labels/pdf", payload,
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        assert response_headers["Content-Type"] == "application/pdf"
+        assert response_headers["Cache-Control"] == "no-store"
+        assert pdf_data.startswith(b"%PDF-")
+        media_box, raster = _pdf_page_and_raster(pdf_data)
+        width_pt, height_pt = 400 * 72 / 25.4, 350 * 72 / 25.4
+        assert abs((media_box[2] - media_box[0]) - width_pt) < 1e-3
+        assert abs((media_box[3] - media_box[1]) - height_pt) < 1e-3
+        assert len(raster) == (400 * 12) * (350 * 12) // 8
+        assert server.job_store.jobs == {}
+        assert server.template_store.list_templates() == ([], [])
+
+
+def test_live_label_pdf_content_disposition_uses_sanitized_name(tmp_path):
+    # REV-003: the optional name travels to the response as an RFC 5987
+    # filename after server-side sanitization; the browser fallback stays local.
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        elements = [{
+            "type": "text", "value": "PDF-42", "x_mm": 2, "y_mm": 2,
+            "width_mm": 20, "height_mm": 8,
+        }]
+
+        def _request(name, expected):
+            payload = {"media_id": "40x25", "elements": elements}
+            if name is not None:
+                payload["name"] = name
+            status, pdf_data, response_headers = _http_request(
+                server, "POST", "/labels/pdf", json.dumps(payload).encode(),
+                {**headers, "Content-Type": "application/json"},
+            )
+            assert status == 200
+            assert pdf_data.startswith(b"%PDF-")
+            disposition = response_headers["Content-Disposition"]
+            assert 'filename="label.pdf"' in disposition
+            extended = re.search(r"filename\*=UTF-8''([^;]+)", disposition)
+            assert extended is not None
+            assert urllib.parse.unquote(extended.group(1)) == expected
+
+        _request("Звіт #1 / a\\b.txt", "Звіт #1  ab.txt.pdf")
+        _request("///", "label.pdf")
+        _request("   ...   ", "label.pdf")
+        _request("x" * 150, "x" * 120 + ".pdf")
+
+
+def test_live_label_pdf_rejects_overlaps_and_accepts_adjacent_elements(tmp_path):
+    # REV-004: /labels/pdf shares the template overlap rule, and invalid
+    # geometry still surfaces the localized raster error instead of a crash.
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        overlapping = [
+            {"type": "text", "value": "A", "x_mm": 2, "y_mm": 2, "width_mm": 20, "height_mm": 8},
+            {"type": "text", "value": "B", "x_mm": 12, "y_mm": 5, "width_mm": 20, "height_mm": 8},
+        ]
+        status, body, _ = _http_request(
+            server, "POST", "/labels/pdf",
+            json.dumps({"media_id": "40x25", "elements": overlapping}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 400
+        assert json.loads(body)["error_code"] == "error.layout_overlap"
+
+        adjacent = [
+            {"type": "text", "value": "A", "x_mm": 2, "y_mm": 2, "width_mm": 20, "height_mm": 8},
+            {"type": "text", "value": "B", "x_mm": 22, "y_mm": 2, "width_mm": 16, "height_mm": 8},
+        ]
+        status, pdf_data, _ = _http_request(
+            server, "POST", "/labels/pdf",
+            json.dumps({"media_id": "40x25", "elements": adjacent}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        assert pdf_data.startswith(b"%PDF-")
+
+        malformed = [
+            {"type": "text", "value": "A", "x_mm": "abc", "y_mm": 2, "width_mm": 20, "height_mm": 8},
+        ]
+        status, body, _ = _http_request(
+            server, "POST", "/labels/pdf",
+            json.dumps({"media_id": "40x25", "elements": malformed}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 400
+        assert json.loads(body)["error_code"] == "error.layout_bounds"
+
+
+def test_label_routes_release_locks_before_sending_responses(tmp_path, monkeypatch):
+    # REV-005: response bodies are computed under the locks and sent after
+    # release. Assert this at the actual HTTP-write boundary.
+    with _running_server(tmp_path) as server:
+        headers = _session_headers(server)
+        elements = [{
+            "type": "text", "value": "PDF-42", "x_mm": 2, "y_mm": 2,
+            "width_mm": 20, "height_mm": 8,
+        }]
+        preview_payload = json.dumps({"media_id": "40x25", "elements": elements}).encode()
+        pdf_payload = json.dumps({"media_id": "40x25", "elements": elements}).encode()
+        sent_responses = []
+        original_send = PrintHandler._send
+
+        def verify_locks_released(handler, status, body, content_type, extra=None):
+            if content_type in {"image/png", "application/pdf"}:
+                sent_responses.append((
+                    content_type,
+                    server.upload_lock.locked(),
+                    server.media_lock._is_owned(),
+                ))
+            original_send(handler, status, body, content_type, extra)
+
+        monkeypatch.setattr(PrintHandler, "_send", verify_locks_released)
+
+        assert _http_request(server, "POST", "/labels/preview", preview_payload, {**headers, "Content-Type": "application/json"})[0] == 200
+        assert server.upload_lock.acquire(blocking=False)
+        server.upload_lock.release()
+        with server.media_lock:
+            pass
+
+        assert _http_request(server, "POST", "/labels/pdf", pdf_payload, {**headers, "Content-Type": "application/json"})[0] == 200
+        assert server.upload_lock.acquire(blocking=False)
+        server.upload_lock.release()
+        assert sent_responses == [
+            ("image/png", False, False),
+            ("application/pdf", False, False),
+        ]
+
+        assert _http_request(
+            server, "POST", "/labels/pdf",
+            json.dumps({"media_id": "nonexistent", "elements": []}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )[0] == 400
+        assert server.upload_lock.acquire(blocking=False)
+        server.upload_lock.release()
+
+        assert _http_request(
+            server, "POST", "/labels/preview",
+            json.dumps({"media_id": "nonexistent", "elements": []}).encode(),
+            {**headers, "Content-Type": "application/json"},
+        )[0] == 400
+        assert server.upload_lock.acquire(blocking=False)
+        server.upload_lock.release()
 
 
 def test_saved_template_batch_transfers_generated_bytes_to_tcp_emulator(tmp_path):
