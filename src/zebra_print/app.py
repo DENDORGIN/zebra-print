@@ -1054,8 +1054,8 @@ class PrintHandler(BaseHTTPRequestHandler):
                 asset_loader = lambda asset_id, digest, image_format: self.server.template_store.get_asset(
                     asset_id, digest, image_format, owner=token,
                 )
-            image, _ = render_label(data.get("elements"), profile, asset_loader)
-            return HTTPStatus.OK, preview_bytes(image), "image/png", None
+            raster = label_bitmap(build_label_raster(data.get("elements"), profile, asset_loader))
+            return HTTPStatus.OK, preview_bytes(raster), "image/png", None
         except LocalizedValueError as exc:
             return self._error_response(HTTPStatus.BAD_REQUEST, exc.key, params=exc.params)
         except (ValueError, OSError) as exc:

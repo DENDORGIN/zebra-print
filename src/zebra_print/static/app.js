@@ -105,7 +105,7 @@
   let editorPreviewObjectUrl = null;
   let pdfDownloading = false;
   let editorFetchGate = Promise.resolve();
-  let editorFetchIdle = true;
+  let editorFetchPending = 0;
   let openTemplateId = null;
   let libraryTemplates = [];
   let mediaProfiles = [];
@@ -715,16 +715,33 @@
       editorPreviewObjectUrl = null;
     }
   };
-  const queuedEditorFetch = (url, init) => {
+  const abortError = () => Object.assign(new Error("The operation was aborted."), {name: "AbortError"});
+  const abortReason = (signal) => (signal?.reason?.name === "AbortError" ? signal.reason : abortError());
+  const queuedEditorFetch = (url, init, shouldIssue = null) => {
+    const signal = init?.signal;
+    const issue = () => {
+      if (signal?.aborted) throw abortReason(signal);
+      if (shouldIssue && !shouldIssue()) return Promise.resolve(null);
+      return fetch(url, init);
+    };
     let task;
-    if (editorFetchIdle) {
-      task = fetch(url, init);
+    if (editorFetchPending === 0) {
+      try {
+        task = issue();
+      } catch (error) {
+        task = Promise.reject(error);
+      }
     } else {
-      task = editorFetchGate.then(() => fetch(url, init));
+      task = editorFetchGate.then(issue);
     }
-    editorFetchIdle = false;
-    editorFetchGate = task.finally(() => { editorFetchIdle = true; }).catch(() => undefined);
-    return task;
+    editorFetchPending += 1;
+    editorFetchGate = task.finally(() => { editorFetchPending -= 1; }).catch(() => undefined);
+    if (!signal) return task;
+    const aborted = new Promise((resolve, reject) => {
+      if (signal.aborted) { reject(abortReason(signal)); return; }
+      signal.addEventListener("abort", () => reject(abortReason(signal)), {once: true});
+    });
+    return Promise.race([task, aborted]);
   };
   const updateEditorPreview = () => {
     const revision = ++editorPreviewRevision;
@@ -815,7 +832,8 @@
           headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
           body: JSON.stringify({media_id: mediaId, elements}),
           cache: "no-store",
-        });
+        }, () => revision === editorPreviewRevision);
+        if (!response) return;
         if (!response.ok) {
           let payload = {};
           try { payload = await response.json(); } catch (_) {}

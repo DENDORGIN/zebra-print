@@ -1879,6 +1879,118 @@ test("editor PDF export aborts at the deadline and reports a localized timeout",
   assert.equal(ui.element("#editor-pdf-status").className, "status success");
 });
 
+test("editor skips stale queued previews so PDF export uses the current snapshot", async () => {
+  // REV-001: preview revisions are checked when each queued request reaches
+  // the head of the queue, so stale snapshots cannot delay the PDF export.
+  const ui = await fixture(null, [], {deferPreview: true});
+  ui.element("#templates-tab").events.click();
+  ui.element("#editor-add-text").events.click();
+  const value = ui.element("#editor-elements").children[0].children[1].children[1];
+  value.value = "first value";
+  value.events.input();
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.equal(ui.previewRequests.length, 1);
+  assert.equal(JSON.parse(ui.previewRequests[0].body).elements[0].value, "first value");
+
+  for (const snapshot of ["second value", "third value", "current value"]) {
+    value.value = snapshot;
+    value.events.input();
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(ui.previewRequests.length, 1, "preview waits behind the active request");
+  }
+
+  const exporting = ui.element("#editor-pdf-download").events.click();
+  assert.equal(ui.pdfRequests.length, 0);
+  assert.equal(ui.element("#editor-pdf-download").disabled, true);
+
+  ui.previewRequests[0].respond({});
+  await nextTurn();
+  assert.equal(ui.previewRequests.length, 1, "queued stale snapshots do not reach the server");
+  assert.equal(ui.pdfRequests.length, 1);
+  assert.equal(JSON.parse(ui.pdfRequests[0].body).elements[0].value, "current value");
+
+  ui.pdfRequests[0].respond({});
+  await exporting;
+  assert.equal(ui.downloads.length, 1);
+  assert.equal(ui.element("#editor-pdf-status").textContent, "Завантаження розпочато…");
+  assert.equal(ui.element("#editor-pdf-status").className, "status success");
+
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.equal(ui.previewRequests.length, 2);
+  assert.equal(JSON.parse(ui.previewRequests[1].body).elements[0].value, "current value");
+  ui.previewRequests[1].respond({});
+  await nextTurn();
+  assert.equal(ui.element("#editor-preview-image").hidden, false);
+  assert.equal(ui.element("#editor-preview-status").textContent, "Попередній перегляд оновлено. Фактичний друк може відрізнятися.");
+  assert.equal(ui.element("#editor-preview-status").className, "status editor-preview-status success");
+});
+
+test("editor PDF export queued behind a preview aborts at the deadline without a deferred request", async () => {
+  // REV-005: the 15 s deadline (5 ms in the harness) also applies to waiting
+  // in the queue; the overdue export must not issue a deferred HTTP request.
+  const ui = await fixture(null, [], {deferPreview: true});
+  ui.element("#templates-tab").events.click();
+  ui.element("#editor-add-text").events.click();
+  const value = ui.element("#editor-elements").children[0].children[1].children[1];
+  value.value = "synthetic value";
+  value.events.input();
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.equal(ui.previewRequests.length, 1);
+
+  const exporting = ui.element("#editor-pdf-download").events.click();
+  assert.equal(ui.pdfRequests.length, 0);
+  assert.equal(ui.element("#editor-pdf-download").disabled, true);
+
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(ui.element("#editor-pdf-status").textContent, "Час виконання запиту вичерпано. Спробуйте ще раз або спростіть макет.");
+  assert.equal(ui.element("#editor-pdf-status").className, "status error");
+  assert.equal(ui.element("#editor-pdf-download").disabled, false);
+  assert.equal(ui.downloads.length, 0);
+  assert.equal(value.value, "synthetic value");
+
+  ui.previewRequests[0].respond({});
+  await nextTurn();
+  assert.equal(ui.pdfRequests.length, 0, "no deferred request after abort");
+
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.equal(ui.previewRequests.length, 2);
+  ui.previewRequests[1].respond({});
+  await nextTurn();
+  assert.equal(ui.element("#editor-preview-image").hidden, false);
+
+  const retry = ui.element("#editor-pdf-download").events.click();
+  assert.equal(ui.pdfRequests.length, 1);
+  ui.pdfRequests[0].respond({});
+  await retry;
+  assert.equal(ui.downloads.length, 1);
+  assert.equal(ui.element("#editor-pdf-status").className, "status success");
+});
+
+test("editor save button is labelled «Зберегти макет» and enabled once a name is entered", async () => {
+  // REV-006: the action must be explicitly named in all six catalogs; the
+  // 320 px layout check is a browser-level verification.
+  const labels = {
+    uk: "Зберегти макет", en: "Save layout", de: "Layout speichern",
+    fr: "Enregistrer la mise en page", es: "Guardar diseño", pl: "Zapisz układ",
+  };
+  for (const [language, label] of Object.entries(labels)) {
+    const catalog = JSON.parse(fs.readFileSync(
+      path.join(__dirname, "../src/zebra_print/static/i18n", language + ".json"), "utf8",
+    ));
+    assert.equal(catalog["templates.save"], label, language + " templates.save");
+  }
+  assert.match(template, /id="template-save"[^>]*data-i18n="templates\.save"/);
+
+  const ui = await fixture();
+  ui.element("#templates-tab").events.click();
+  assert.equal(ui.element("#template-save").disabled, true);
+  ui.element("#editor-add-text").events.click();
+  ui.element("#template-name").value = "Labeled fixture";
+  ui.element("#template-name").events.input();
+  assert.equal(ui.element("#editor-save-hint").textContent, "");
+  assert.equal(ui.element("#template-save").disabled, false);
+});
+
 test("editor save hints describe missing name, overlaps, and incomplete images", async () => {
   const ui = await fixture();
   ui.element("#templates-tab").events.click();

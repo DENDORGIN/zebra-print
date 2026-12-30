@@ -849,9 +849,9 @@ def test_live_label_pdf_returns_400_for_bad_request_body(tmp_path):
 
 
 def test_live_label_pdf_exports_beyond_zpl_limit_without_job_side_effects(tmp_path):
-    # REV-002: /labels/pdf builds the PDF directly from the raster and must
-    # not go through render_label()'s 2 MiB ZPL limit, while the job-preparation
-    # path keeps enforcing it.
+    # REV-002: /labels/pdf and /labels/preview both build from the shared
+    # monochrome raster and must not go through render_label()'s 2 MiB ZPL
+    # limit, while the job-preparation path keeps enforcing it.
     with _running_server(tmp_path) as server:
         headers = _session_headers(server)
         status, body, _ = _http_request(
@@ -886,6 +886,15 @@ def test_live_label_pdf_exports_beyond_zpl_limit_without_job_side_effects(tmp_pa
         assert abs((media_box[2] - media_box[0]) - width_pt) < 1e-3
         assert abs((media_box[3] - media_box[1]) - height_pt) < 1e-3
         assert len(raster) == (400 * 12) * (350 * 12) // 8
+        status, preview_data, preview_headers = _http_request(
+            server, "POST", "/labels/preview", payload,
+            {**headers, "Content-Type": "application/json"},
+        )
+        assert status == 200
+        assert preview_headers["Content-Type"] == "image/png"
+        assert preview_headers["Cache-Control"] == "no-store"
+        with Image.open(io.BytesIO(preview_data)) as preview_image:
+            assert preview_image.size == (400 * 12, 350 * 12)
         assert server.job_store.jobs == {}
         assert server.template_store.list_templates() == ([], [])
 
